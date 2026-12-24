@@ -1,3 +1,21 @@
+function executableText(code: string) {
+  return code.replace(/\/\*[^]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, " ");
+}
+
+// Apply only to explicit persistence requests. Short-lived UI state is valid.
+function wantsStorage(prompt: string) {
+  return !/(?:无需|不用|不必|不要|禁止)(?:保存|持久化)|(?:刷新|重载)(?:后)?(?:重置|清空|归零)/.test(prompt) &&
+    /(?:刷新|重载|重新打开|下次打开|重启).{0,14}(?:保留|保存|记住|恢复|不丢|还在|仍在|不变|不清|不重置)|(?:持久化|自动保存|本地保存|保存到本地|跨会话|persist(?:ence|ent)?\b|survive (?:a )?(?:refresh|reload))/i.test(prompt);
+}
+
+export function checkStorage(prompt: string, code: string) {
+  if (!wantsStorage(prompt)) return;
+  const js = executableText(code);
+  if (!/\buseStoredState\s*(?:<[^;]+?>\s*)?\(/.test(js)) {
+    throw Error("需求明确要求刷新后保留数据。请把需要保存的业务状态从 useState(initial) 改为 useStoredState('稳定的字段名', initial)，使用它的 setter 更新数据，不要自行定义该 Hook。");
+  }
+}
+
 export async function generate(
   prompt: string,
   code: string,
@@ -7,13 +25,16 @@ export async function generate(
   progress: (size: number) => void,
   onModel?: (name: string) => void,
 ) {
+  const request = wantsStorage(prompt) && prompt.length < 2200
+    ? prompt + "\n保存要求：直接调用内置 useStoredState(固定字符串键, 初始值) 管理需要保存的数值或记录。仅临时输入用 useState。"
+    : prompt;
   const res = await fetch("/api/generate", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       ...(key ? { "x-forge-key": key } : {}),
     },
-    body: JSON.stringify({ prompt, code, error }),
+    body: JSON.stringify({ prompt: request, code, error }),
     signal,
   });
   if (!res.ok || !res.body)
@@ -67,7 +88,7 @@ export function extractComponent(text: string) {
 
 // Usability check, not a security boundary. The browser sandbox stays in force.
 export function checkInteractions(code: string) {
-  const js = code.replace(/\/\*[^]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, " ");
+  const js = executableText(code);
   const blocked = js.match(/(?:^|[^.\w$])(?:(?:window|globalThis)\s*\.\s*)?(prompt|alert|confirm)\s*\(/);
   if (blocked) {
     throw Error("预览不支持 " + blocked[1] + "() 弹窗。请改用页内输入框、确认按钮或提示文字。");
