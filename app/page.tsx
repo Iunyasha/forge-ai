@@ -104,7 +104,7 @@ export default function Home() {
     [toast, msg] = useState("");
   const [status, stage] = useState(""),
     [waiting, pending] = useState(""),
-    [failure, fail] = useState(""),
+    [failure, fail] = useState<string | ValidatorUnavailable>(""),
     [runtime, report] = useState("");
   const [mobile, phone] = useState(false),
     [fullscreen, expand] = useState(false),
@@ -115,7 +115,13 @@ export default function Home() {
     [more, moreDemos] = useState(false),
     [mine, showMine] = useState(false);
   const [config, setConfig] = useState<Availability | null | "error">(null),
-    [preferred, prefer] = useState<Provider | null>(null),
+    [preferred, prefer] = useState<Provider | null>(() => {
+      if (typeof window === "undefined") return null;
+      try {
+        const saved = localStorage.getItem(preferenceKey);
+        return saved === "glm" || saved === "deepseek" ? saved : null;
+      } catch { return null; }
+    }),
     [secret, setSecret] = useState(""),
     [entry, setEntry] = useState(""),
     [offline, setOffline] = useState(false);
@@ -180,10 +186,6 @@ export default function Home() {
         if (location.hash && window.innerWidth <= 760) collapse(true);
       })
       .catch(() => fail("浏览器无法打开项目存储，请检查隐私设置。"));
-    try {
-      const saved = localStorage.getItem(preferenceKey);
-      if (saved === "glm" || saved === "deepseek") prefer(saved);
-    } catch { /* Some embedded browsers disable storage. */ }
     void loadConfig();
     const change = () => {
       cancel.current?.abort();
@@ -382,7 +384,7 @@ export default function Home() {
     } catch (e) {
       if (signal.aborted) {
         if (signal.reason !== "use-template") msg("已停止生成");
-      } else fail((e as Error).message || "生成失败，请重试");
+      } else fail(e instanceof ValidatorUnavailable ? e : (e as Error).message || "生成失败，请重试");
     } finally {
       stage("");
       pending("");
@@ -532,11 +534,11 @@ export default function Home() {
   const warning = failure ? (
     <div role="alert" className="warning">
       <CircleAlert size={17} />
-      <span>{failure}
-        {deepseek && hasGLM && (
+      <span>{failure instanceof ValidatorUnavailable ? failure.message : failure}
+        {!(failure instanceof ValidatorUnavailable) && deepseek && hasGLM && (
           <button className="switchModel" onClick={() => chooseModel("glm")}>切换到 GLM</button>
         )}
-        {templateChoice}
+        {!(failure instanceof ValidatorUnavailable) && templateChoice}
       </span>
       <button aria-label="关闭提示" onClick={() => fail("")}>
         <X size={16} />
