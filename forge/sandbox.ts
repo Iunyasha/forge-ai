@@ -29,7 +29,7 @@ export async function makeHTML(
   project: string,
   data: DataMap,
   uid: string,
-  standalone = false,
+  mode: "preview" | "inspect" | "standalone" = "preview",
 ) {
   const [{ transform }, runtime, assets] = await Promise.all([
     import("sucrase"),
@@ -46,7 +46,8 @@ export async function makeHTML(
   const config = JSON.stringify({
     uid,
     data,
-    standalone,
+    standalone: mode === "standalone",
+    inspecting: mode === "inspect",
     assets,
     project: "forge-" + project,
   }).replace(/</g, "\\u003c");

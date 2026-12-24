@@ -8,7 +8,7 @@ import { CircleAlert, RefreshCw } from "lucide-react";
 export async function inspect(code: string, id: string, signal: AbortSignal) {
   checkInteractions(code);
   const uid = crypto.randomUUID();
-  const html = await makeHTML(code, id, (await records(id)) || {}, uid);
+  const html = await makeHTML(code, id, (await records(id)) || {}, uid, "inspect");
   signal.throwIfAborted();
   return new Promise<void>((resolve, reject) => {
     const el = document.createElement("iframe");
@@ -131,7 +131,7 @@ export async function downloadApp(p: Project) {
     p.id,
     data || {},
     crypto.randomUUID(),
-    true,
+    "standalone",
   );
   const url = URL.createObjectURL(
     new Blob([html], { type: "text/html;charset=utf-8" }),

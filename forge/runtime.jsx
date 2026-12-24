@@ -1,5 +1,6 @@
 // Bundled locally. Only ever executed in the sandbox or the standalone export.
 import React from "react";
+import { probeAddAction } from "./probe";
 import { createRoot } from "react-dom/client";
 import { compile } from "tailwindcss";
 import tailwind from "tailwindcss/index.css" with { type: "text" };
@@ -85,7 +86,7 @@ const Icons = {
   Camera,
   ShoppingCart,
 };
-const { uid, data, standalone, assets, project } = window.__config;
+const { uid, data, standalone, inspecting, assets, project } = window.__config;
 delete window.__config;
 let values = data;
 if (standalone)
@@ -116,7 +117,7 @@ function useStoredState(key, initial) {
       try {
         localStorage.setItem(project, JSON.stringify(values));
       } catch {}
-    } else send("save", { values });
+    } else if (!inspecting) send("save", { values });
   }, [key, state]);
   return [state, setState];
 }
@@ -145,6 +146,7 @@ function Mounted() {
           !Array.from(document.styleSheets).some(
             sheet => sheet.ownerNode?.id !== "forge-base" && sheet.cssRules.length,
           );
+        if (inspecting && !unstyled) await probeAddAction(root);
         send("ready", { unstyled });
       } catch (error) {
         report(error);
