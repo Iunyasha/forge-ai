@@ -53,6 +53,51 @@ const label = element => [element.innerText, element.title, element.placeholder,
   element.getAttribute("aria-label"), element.querySelector("[aria-label]")?.getAttribute("aria-label"), element.name].filter(Boolean).join(" ").trim();
 const visible = element => !element.disabled && element.getClientRects().length;
 const testValue = "验收样例Q7";
+// Compare displayed categories with filtered rows, including records created
+// before the field existed. Keep row content inside the disposable frame.
+async function verifyFilters(root, picker, step) {
+  const normalize = text => text.trim().toLowerCase().replace(/\s+|优先级|priority/g, "");
+  const options = [...picker.options].map(o => normalize(o.textContent)).filter(Boolean);
+  if (options.length < 2 || options.length > 5 || new Set(options).size !== options.length) return false;
+  const names = ["all", ...options];
+  const match = (nodes, name) => nodes.find(n => {
+    const value = normalize(n.textContent);
+    return name === "all" ? /^(全部|所有|all)(任务)?$/.test(value) : value === name;
+  });
+  const filter = [...root.querySelectorAll("select")].find(s => s !== picker && visible(s) &&
+    names.every(name => match([...s.options], name)));
+  const buttons = () => [...root.querySelectorAll("button,[role=tab]")].filter(el =>
+    visible(el) && !el.closest("li,tr,[role=listitem]"));
+  if (!filter && !names.every(name => match(buttons(), name))) return false;
+  const select = async name => {
+    if (filter) {
+      filter.value = match([...filter.options], name).value;
+      filter.dispatchEvent(new Event("change", { bubbles: true }));
+    } else match(buttons(), name)?.click();
+    await pause(150);
+  };
+  const records = () => [...root.querySelectorAll("li,tr,[role=listitem]")].filter(visible);
+  const key = row => row.textContent.replace(/\s/g, "");
+  const all = records();
+  if (!all.some(row => row.textContent.includes(testValue))) return false;
+  const sample = all.slice(0, 60).map(row => {
+    const tags = [...row.querySelectorAll("span,small,em,strong,b,td,div")].filter(el => !el.children.length)
+      .map(el => normalize(el.textContent)).filter(text => options.includes(text));
+    return { id: key(row), tag: tags.length === 1 ? tags[0] : "" };
+  }).filter(item => item.tag);
+  if (!sample.length) return false;
+  step("核对新旧记录的分类筛选");
+  for (const name of options) {
+    await select(name);
+    const shown = new Set(records().map(key));
+    if (sample.some(item => shown.has(item.id) !== (item.tag === name)))
+      throw Error("列表标签与筛选不一致。旧记录可能没有新增字段，请在渲染和筛选前对所有记录统一补全默认值，例如用 item.priority ?? 'medium'，展示与筛选使用同一份规范化数据。");
+  }
+  await select("all");
+  const restored = new Set(records().map(key));
+  if (sample.some(item => !restored.has(item.id))) throw Error("切回全部后，列表未恢复原有记录。");
+  return true;
+}
 function enter(field, inputValue = testValue) {
   if (!field || !visible(field) || /password|file|hidden/.test(field.type)) return false;
   const value = field.tagName === "SELECT" ? [...field.options].find(o => !o.disabled && o.value && !o.selected)?.value
@@ -133,6 +178,7 @@ export async function probeActions(root, plan, step) {
     if (!restart && plan.arrows) throw Error("没有找到可点击的重开按钮，请提供文字或 aria-label。");
     if (restart) { await click(restart); checked.push("重开点击"); }
   }
+  let priorityPicker;
   if (plan.priority) {
     step("优先级选择");
     const priority = [...root.querySelectorAll("select")].filter(visible).find(s =>
@@ -143,6 +189,7 @@ export async function probeActions(root, plan, step) {
     priority.dispatchEvent(new Event("change", { bubbles: true }));
     await pause();
     if (priority.value !== high.value) throw Error("选择高优先级后控件没有保持选项。");
+    priorityPicker = priority;
     checked.push("优先级选择");
   }
   const searchField = () => [...root.querySelectorAll(selectors.input)].find(f => visible(f) &&
@@ -162,6 +209,8 @@ export async function probeActions(root, plan, step) {
     if (plan.add && !found) throw Error("输入任务名称并添加后，列表没有显示新增任务。请检查表单绑定、筛选和提交逻辑。");
     if (found) checked.push("新增记录");
     else if (before !== state()) checked.push("表单提交有响应");
+    if (found && priorityPicker && await verifyFilters(root, priorityPicker, step))
+      checked.push("分类筛选与全部记录恢复");
     const row = () => {
       let el = [...root.querySelectorAll("li,td,p,span,div,label,strong")].reverse()
         .find(e => e.textContent.includes(testValue));
