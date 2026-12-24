@@ -18,6 +18,15 @@ client_class = httpx.AsyncClient
 
 with TestClient(api.app) as client:
     assert client.get("/api/generate").json()["backup"] == "glm-4-flash-250414"
+    assert client.get("/api/generate").json()["validator"] is True
+    validate_url = "/api/validate"
+    assert client.post(validate_url, headers={"Origin": "https://other.test"}, json={"js": "abc"}).status_code == 403
+    assert client.post(validate_url, json={"js": "abc", "keys": [1]}).status_code == 400
+    assert client.post(validate_url, json={"js": "abc", "keys": ["w"] * 17}).status_code == 400
+    assert client.post(validate_url, json={"js": "a" * 410000}).status_code == 413
+    assert client.post(validate_url, json={"js": "exports.default = () => null"}).json()["status"] == "passed"
+    assert client.post(validate_url, json={"js": 'throw Error("broken")'}).json()["status"] == "error"
+    print("ModelScope: 6 sandbox API cases passed")
     cases = [
         ([0], 200, api.MODEL), ([1302, 0], 200, api.BACKUP),
         (["1305", 0], 200, api.BACKUP), ([1305, 1302], 429, "两个免费模型"),

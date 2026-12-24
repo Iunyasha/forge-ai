@@ -28,9 +28,11 @@ for (const code of [1302, "1305"]) {
     assert.deepEqual(models, ["GLM-4-Flash-250414"]);
     assert.deepEqual(calls.map(c => c.model), [primary, backup]);
     assert.deepEqual(calls[0].messages, calls[1].messages);
-    assert.deepEqual(JSON.parse(calls[1].messages[1].content), {
-      request: prompt, currentSource: previous, repairError: "补充输入框"
-    });
+    const sent = JSON.parse(calls[1].messages[1].content);
+    assert.equal(sent.request.split("\n")[0], prompt);
+    assert.match(sent.request, /type='search'/);
+    assert.equal(sent.currentSource, previous);
+    assert.equal(sent.repairError, "补充输入框");
     assert.equal("thinking" in calls[1], false);
   });
 }
