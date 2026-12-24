@@ -48,15 +48,17 @@ export async function generate(
   signal: AbortSignal,
   progress: (size: number) => void,
   onModel?: (name: string) => void,
+  provider: "deepseek" | "glm" = "glm",
 ) {
   const request = prompt + guidance(prompt, code);
+  const deepseek = provider === "deepseek";
   const res = await fetch("/api/generate", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      ...(key ? { "x-forge-key": key } : {}),
+      ...(!deepseek && key ? { "x-forge-key": key } : {}),
     },
-    body: JSON.stringify({ prompt: request, code, error }),
+    body: JSON.stringify({ prompt: request, code, error, ...(deepseek ? { provider } : {}) }),
     signal,
   });
   if (!res.ok || !res.body)
@@ -64,11 +66,16 @@ export async function generate(
       ((await res.json().catch(() => null)) as { error?: string } | null)
         ?.error || "请求失败，请检查网络。",
     );
-  onModel?.(res.headers.get("X-Forge-Model") === "glm-4-flash-250414"
+  const model = res.headers.get("X-Forge-Model");
+  if (deepseek !== (model === "deepseek-v4-flash")) {
+    await res.body.cancel();
+    throw Error("服务返回的模型与所选模型不一致，请刷新后重试。");
+  }
+  onModel?.(deepseek ? "DeepSeek-V4-Flash" : model === "glm-4-flash-250414"
     ? "GLM-4-Flash-250414" : "GLM-4.7-Flash");
   const stream = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = "",
-    text = "";
+    text = "", complete = false;
   while (true) {
     const { done, value } = await stream.read();
     pending += value || "";
@@ -77,9 +84,10 @@ export async function generate(
     for (const line of lines) {
       if (!line.startsWith("data:")) continue;
       const part = line.slice(5).trim();
-      if (!part || part === "[DONE]") continue;
+      if (!part) continue;
+      if (part === "[DONE]") { complete = true; continue; }
       const obj = JSON.parse(part);
-      if (obj.error) throw Error("智谱服务中断，请重新生成。");
+      if (obj.error) throw Error(deepseek ? "DeepSeek 生成中断，未保存不完整的代码。" : "智谱服务中断，请重新生成。");
       const choice = obj.choices?.[0];
       if (choice?.finish_reason === "length")
         throw Error("代码超出输出长度，请拆分功能后重试。");
@@ -88,6 +96,7 @@ export async function generate(
     }
     if (done) break;
   }
+  if (deepseek && !complete) throw Error("DeepSeek 输出未完成，请稍后重试。");
   if (!text.trim()) throw Error("没有收到应用代码，请稍后重试。");
   return extractComponent(text);
 }
