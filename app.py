@@ -1,4 +1,5 @@
 """Forge AI on ModelScope. Run python app.py --bundle after node deploy/build.mjs."""
+import importlib.util
 import json
 import os
 import re
@@ -26,6 +27,9 @@ def bundle():
         raise ValueError("Check the generation prompt in route.ts before packaging")
     (dest / "system.txt").write_text(prompt[1], encoding="utf-8")
     shutil.copyfile(__file__, dest / "app.py")
+    for name in ("isolated.py", "isolated.js"):
+        shutil.copyfile(ROOT / "forge" / name, dest / name)
+    shutil.copyfile(ROOT / "requirements.txt", dest / "requirements.txt")
     print("Ready:", dest)
 
 
@@ -46,6 +50,9 @@ app.add_middleware(GZipMiddleware, minimum_size=1500)
 secret = (os.getenv("GLM_API_KEY") or os.getenv("ZHIPU_API_KEY") or "").strip()
 system = (ROOT / "system.txt").read_text(encoding="utf-8")
 windows = {}
+spec = importlib.util.spec_from_file_location("forge_isolated", ROOT / "isolated.py")
+isolated = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(isolated)
 
 
 def asset_handler(name):
@@ -82,7 +89,38 @@ def fail(status, reason):
 
 @app.get("/api/generate")
 async def config():
-    return JSONResponse({"configured": bool(secret), "model": MODEL, "backup": BACKUP}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"configured": bool(secret), "model": MODEL, "backup": BACKUP, "validator": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/validate")
+async def validate(request: Request):
+    origin = request.headers.get("origin")
+    host = request.headers.get("host", "")
+    expected = os.getenv("PUBLIC_ORIGIN", "").rstrip("/")
+    if origin and origin not in ([expected] if expected else ["https://" + host, "http://" + host]):
+        return fail(403, "仅支持从本站提交检查")
+    if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+        return fail(400, "需要 JSON 请求")
+    client = request.client.host if request.client else "local"
+    if limited("validate:" + client, 70) or limited("validate:global", 240):
+        return fail(429, "检查频繁，请稍后再试")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 400000:
+            return fail(413, "检查请求过大")
+        data.extend(chunk)
+    try:
+        body = json.loads(data)
+    except (ValueError, RecursionError):
+        return fail(400, "请求格式不正确")
+    if not isinstance(body, dict):
+        return fail(400, "请求格式不正确")
+    js, keys = body.get("js"), body.get("keys", [])
+    if (not isinstance(js, str) or not js or len(js) > 240000 or not isinstance(keys, list)
+            or len(keys) > 16 or any(not isinstance(k, str) or len(k) > 32 for k in keys)):
+        return fail(400, "检查参数不正确")
+    result = await isolated.validate(js, keys)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/generate")
@@ -129,7 +167,7 @@ async def generate(request: Request):
     if "React error #130" in message or "Element type is invalid" in message:
         guidance += "上次渲染了未定义的组件。修复时移除所有图标组件及第三方组件，全部改用原生元素。"
     payload = {
-        "stream": True, "max_tokens": 6800, "temperature": 0.4,
+        "stream": True, "max_tokens": 6800, "temperature": 0.15 if body.get("error") else 0.3,
         "messages": [{"role": "system", "content": guidance}, {"role": "user", "content": message}],
     }
     session = httpx.AsyncClient(timeout=httpx.Timeout(150, connect=12))
