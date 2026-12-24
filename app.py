@@ -1,5 +1,4 @@
 """Forge AI on ModelScope. Run python app.py --bundle after node deploy/build.mjs."""
-import asyncio
 import json
 import os
 import re
@@ -11,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 ASSETS = "index.html app.js app.css runtime.js favicon.svg alpine.jpg lake.jpg peak.jpg".split()
 MODEL = "glm-4.7-flash"
+BACKUP = "glm-4-flash-250414"
 ENDPOINT = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 
 
@@ -82,7 +82,7 @@ def fail(status, reason):
 
 @app.get("/api/generate")
 async def config():
-    return JSONResponse({"configured": bool(secret), "model": MODEL}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"configured": bool(secret), "model": MODEL, "backup": BACKUP}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/generate")
@@ -129,44 +129,54 @@ async def generate(request: Request):
     if "React error #130" in message or "Element type is invalid" in message:
         guidance += "上次渲染了未定义的组件。修复时移除所有图标组件及第三方组件，全部改用原生元素。"
     payload = {
-        "model": MODEL, "stream": True, "thinking": {"type": "disabled"},
-        "max_tokens": 6800, "temperature": 0.4,
+        "stream": True, "max_tokens": 6800, "temperature": 0.4,
         "messages": [{"role": "system", "content": guidance}, {"role": "user", "content": message}],
     }
     session = httpx.AsyncClient(timeout=httpx.Timeout(150, connect=12))
+    # One logical generation. Only an explicit refusal before a stream starts
+    # can switch models. Do not replay partial output or a cancelled request.
+    streaming = False
     try:
-        req = session.build_request("POST", ENDPOINT, json=payload, headers={"Authorization": "Bearer " + key})
-        # Only retry a rejected request if the provider explicitly says it is busy.
-        # Never replay a stream, an account quota error, or a user cancellation.
-        for delay in (4, 10, 0):
-            response = await session.send(req, stream=True)
-            if response.status_code != 429 or not delay:
-                break
-            await response.aread()
-            try:
-                busy = str(response.json()["error"]["code"]) == "1305"
-                wait = max(delay, int(response.headers.get("retry-after", "0")))
-            except (ValueError, TypeError, KeyError):
-                break
-            if not busy or wait > 15:
-                break
-            await response.aclose()
-            await asyncio.sleep(wait)
+        for selected in (MODEL, BACKUP):
             if await request.is_disconnected():
-                await session.aclose()
                 return fail(499, "已取消生成")
+            params = {**payload, "model": selected}
+            if selected == MODEL:
+                params["thinking"] = {"type": "disabled"}
+            req = session.build_request("POST", ENDPOINT, json=params,
+                                        headers={"Authorization": "Bearer " + key})
+            response = await session.send(req, stream=True)
+            status = response.status_code
+            if status == 200:
+                streaming = True
+                break
+            code_id = ""
+            try:
+                if status == 429:
+                    await response.aread()
+                    code_id = str(response.json()["error"]["code"])
+            except (ValueError, KeyError, TypeError):
+                pass
+            finally:
+                await response.aclose()
+            if status in (401, 403):
+                return fail(status, "智谱鉴权未通过，请检查密钥与模型权限。")
+            if status != 429:
+                return fail(502, "智谱暂时无法完成生成，请稍后重试。")
+            if code_id in ("1302", "1305"):
+                if selected == MODEL:
+                    continue
+                return fail(429, "两个免费模型当前均限流或繁忙，请稍后再试。")
+            if code_id == "1113":
+                return fail(429, "智谱返回账户欠费（1113），请检查账户状态。")
+            if code_id in ("1308", "1310"):
+                return fail(429, "智谱使用额度已达上限，请等待额度重置。")
+            return fail(429, "智谱拒绝了本次请求（429），请查看账户限制或稍后重试。")
     except (httpx.HTTPError, UnicodeError):
-        await session.aclose()
         return fail(502, "连接智谱失败或超时，请稍后重试。")
-    if response.status_code != 200:
-        status = response.status_code
-        await response.aclose()
-        await session.aclose()
-        if status in (401, 403):
-            return fail(status, "智谱鉴权未通过，请检查密钥与模型权限。")
-        if status == 429:
-            return fail(429, "智谱调用额度或频率已达限制，请稍后重试。")
-        return fail(502, "智谱暂时无法完成生成，请稍后重试。")
+    finally:
+        if not streaming:
+            await session.aclose()
 
     async def events():
         try:
@@ -179,7 +189,8 @@ async def generate(request: Request):
             await session.aclose()
 
     return StreamingResponse(events(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
+                             headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no",
+                                      "X-Forge-Model": selected})
 
 
 # ModelScope serves its own Gradio shell at /. Keep the isolated React document
