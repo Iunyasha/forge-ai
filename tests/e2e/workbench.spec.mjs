@@ -36,23 +36,26 @@ test.beforeEach(async ({ context, baseURL }) => {
   });
 });
 
-async function openWorkbench(page, responses) {
+async function openWorkbench(page, responses, config) {
   const calls = [];
   await page.route("**/api/generate", route => {
     const request = route.request();
-    if (request.method() === "GET") return route.fallback();
+    if (request.method() === "GET")
+      return config ? route.fulfill({ json: config }) : route.fallback();
     const content = responses[calls.length];
-    calls.push(request.postDataJSON());
+    const body = request.postDataJSON();
+    calls.push({ ...body, hasForgeKey: Object.hasOwn(request.headers(), "x-forge-key") });
     if (!content) return route.fulfill({ status: 500, json: { error: "多余的生成请求" } });
+    if (typeof content !== "string") return route.fulfill(content);
     const event = JSON.stringify({ choices: [{ delta: { content } }] });
     return route.fulfill({
       contentType: "text/event-stream",
-      headers: { "X-Forge-Model": "glm-4.7-flash" },
+      headers: { "X-Forge-Model": body.provider === "deepseek" ? "deepseek-v4-flash" : "glm-4.7-flash" },
       body: `data: ${event}\n\ndata: [DONE]\n\n`,
     });
   });
   await page.goto("/");
-  await expect(page.getByTitle("选择生成方式")).toContainText("GLM-4.7-Flash");
+  await expect(page.getByTitle("选择生成方式")).toContainText(config?.deepseek ? "DeepSeek-V4-Flash" : "GLM-4.7-Flash");
   return calls;
 }
 
@@ -73,6 +76,78 @@ async function download(page, name) {
   await page.getByRole("button", { name }).click();
   return downloaded;
 }
+
+test("旧配置未声明 DeepSeek 时仍默认用 GLM 生成", async ({ page }) => {
+  const calls = await openWorkbench(page, [first], { configured: true });
+  await submit(page, "做一个任务清单");
+  await expect(page.locator(".agent")).toContainText("GLM-4.7-Flash");
+  expect(calls).toHaveLength(1);
+  expect([undefined, "glm"]).toContain(calls[0].provider);
+});
+
+test("默认使用 DeepSeek，手动切换到 GLM 后刷新仍用 GLM 修改", async ({ page }) => {
+  const calls = await openWorkbench(page, [first, second], { configured: true, deepseek: true });
+  await submit(page, "做一个任务清单");
+  await expect(page.locator(".agent")).toContainText("DeepSeek-V4-Flash");
+  await expect(page.locator(".thread")).not.toContainText(/GLM|主模型繁忙|备用模型|降级/);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ provider: "deepseek", hasForgeKey: false });
+
+  const model = page.getByTitle("选择生成方式");
+  await model.click();
+  await page.getByRole("dialog").getByRole("button", { name: /^GLM-4\.7-Flash/ }).click();
+  await expect(model).toContainText("GLM-4.7-Flash");
+  await page.reload();
+  await expect(model).toContainText("GLM-4.7-Flash");
+  await submit(page, "标题改为本周任务", true);
+  await expect(preview(page).getByRole("heading")).toHaveText("本周任务");
+  expect(calls).toHaveLength(2);
+  expect([undefined, "glm"]).toContain(calls[1].provider);
+  expect(calls[1].code).toBe(first);
+  await expect(page.locator(".agent")).toContainText(["DeepSeek-V4-Flash", "GLM-4.7-Flash"]);
+});
+
+test("DeepSeek 限流后不重试，切换到 GLM 保留需求并等待手动提交", async ({ page }) => {
+  const limited = { status: 429, json: { error: "DeepSeek 请求限流，请稍后再试。" } };
+  const calls = await openWorkbench(page, [limited, first], { configured: true, deepseek: true });
+  const prompt = "做一个可以添加任务的清单";
+  await submit(page, prompt);
+  await expect(page.getByRole("alert")).toContainText("限流");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ provider: "deepseek", hasForgeKey: false });
+
+  await page.getByRole("button", { name: /切换到 GLM/ }).click();
+  await expect(page.getByTitle("选择生成方式")).toContainText("GLM-4.7-Flash");
+  await expect(page.getByRole("textbox", { name: "应用需求" })).toHaveValue(prompt);
+  const generate = page.getByRole("button", { name: "生成应用" });
+  await expect(generate).toBeEnabled();
+  expect(calls).toHaveLength(1);
+  await generate.click();
+  await expect(page.locator(".agent")).toContainText("GLM-4.7-Flash");
+  expect(calls).toHaveLength(2);
+  expect([undefined, "glm"]).toContain(calls[1].provider);
+  expect(calls[1].prompt).toContain(prompt);
+});
+
+test("仅配置 DeepSeek 时验证失败只修复一次，保留原版本和数据", async ({ page }) => {
+  const invalid = 'export default function App() { throw Error("无法加载列表"); }';
+  const calls = await openWorkbench(page, [first, invalid, invalid], { configured: false, deepseek: true });
+  const app = preview(page);
+  await submit(page, "做一个任务清单");
+  await addTask(app, "保留的记录");
+  await submit(page, "增加搜索功能", true);
+  await expect(page.getByRole("alert")).toContainText(/1 次修复.*已保留原版本/);
+  expect(calls).toHaveLength(3);
+  for (const call of calls) expect(call).toMatchObject({ provider: "deepseek", hasForgeKey: false });
+  expect(calls[1].code).toBe(first);
+  expect(calls[2].code).toBe(invalid);
+  expect(calls[2].error).toContain("无法加载列表");
+  await expect(app.getByRole("listitem")).toHaveText(["保留的记录"]);
+  await page.reload();
+  await expect(page.locator(".version")).toHaveCount(1);
+  await expect(app.getByRole("heading")).toHaveText("今日任务");
+  await expect(app.getByRole("listitem")).toHaveText(["保留的记录"]);
+});
 
 test("新增任务、刷新、修改标题再回滚，两个版本共享最新记录", async ({ page }) => {
   const calls = await openWorkbench(page, [first, second]);
