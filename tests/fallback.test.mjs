@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { POST } from "../app/api/generate/route.ts";
-import { generate } from "../forge/glm.ts";
+import { checkStorage, generate } from "../forge/glm.ts";
 
 const url = "https://test.example/api/generate";
 const prompt = "新增可搜索的清单";
@@ -75,4 +75,13 @@ test("两模型都繁忙时只切换一次，取消后不发下一次请求", as
   assert.equal(calls, 2);
   await POST(req(ctrl.signal));
   assert.equal(calls, 3);
+});
+
+test("明确要求刷新保留时拦截只使用临时状态的结果，保留有意重置和普通临时 UI", () => {
+  const prompt = "饮水记录器，刷新保留进度";
+  const missing = "const [water, setWater] = useState(0); // useStoredState('water',0)";
+  assert.throws(() => checkStorage(prompt, missing), /useStoredState/);
+  checkStorage(prompt, 'const [water, setWater] = useStoredState("water", 0)');
+  checkStorage("喝水提醒，每次刷新后清空", missing);
+  checkStorage("网页，刷新按钮更新列表", missing);
 });
