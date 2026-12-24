@@ -106,18 +106,36 @@ export default function Home() {
     [draftOverride, edit] = useState<string | null>(null),
     [more, moreDemos] = useState(false),
     [mine, showMine] = useState(false);
-  const [configured, setConfig] = useState(false),
+  const [configured, setConfig] = useState<boolean | null | "error">(null),
     [secret, setSecret] = useState(""),
     [entry, setEntry] = useState(""),
     [offline, setOffline] = useState(false);
   const [removeId, target] = useState(""),
     [filter, search] = useState("");
   const validator = useRef(false);
+  const configRequest = useRef<Promise<boolean | null> | null>(null);
+  const loadConfig = useCallback(() => {
+    if (configRequest.current) return configRequest.current;
+    setConfig(null);
+    const request = fetch("/api/generate", { cache: "no-store", signal: AbortSignal.timeout(10000) })
+      .then(async response => {
+        if (!response.ok) throw Error();
+        const info = await response.json() as { configured?: unknown; validator?: unknown };
+        if (typeof info.configured !== "boolean") throw Error();
+        validator.current = info.validator === true;
+        setConfig(info.configured);
+        return info.configured;
+      })
+      .catch(() => { setConfig("error"); return null; })
+      .finally(() => { configRequest.current = null; });
+    configRequest.current = request;
+    return request;
+  }, []);
   const replay = useRef<Action[]>([]);
   const cancel = useRef<AbortController | null>(null),
     textarea = useRef<HTMLTextAreaElement>(null),
     chat = useRef<HTMLDivElement>(null);
-  const hasGLM = Boolean(configured || secret),
+  const hasGLM = Boolean(configured === true || secret),
     glm = hasGLM && !offline;
   const draft = draftOverride ?? v?.code ?? "";
   const dialog = useCallback((next: Modal) => {
@@ -125,7 +143,8 @@ export default function Home() {
     if (next !== "settings") setEntry("");
     if (next !== "projects") search("");
   }, []);
-  const mode = glm ? MODEL : "本地模板";
+  const localMode = offline || (configured === false && !secret);
+  const mode = glm ? MODEL : localMode ? "本地模板" : configured === "error" ? "连接失败" : "正在连接";
   const working = Boolean(status);
   // Never replace a custom request or an existing project with a sample.
   const alternative = !p && glm ? demos.find(d =>
@@ -147,13 +166,7 @@ export default function Home() {
         if (location.hash && window.innerWidth <= 760) collapse(true);
       })
       .catch(() => fail("浏览器无法打开项目存储，请检查隐私设置。"));
-    fetch("/api/generate", { cache: "no-store" })
-      .then((r) => r.json() as Promise<{ configured?: boolean; validator?: boolean }>)
-      .then((r) => {
-        validator.current = r.validator === true;
-        setConfig(!!r.configured);
-      })
-      .catch(() => {});
+    void loadConfig();
     const change = () => {
       cancel.current?.abort();
       edit(null);
@@ -178,7 +191,7 @@ export default function Home() {
       window.removeEventListener("popstate", change);
       window.removeEventListener("keydown", esc);
     };
-  }, [dialog]);
+  }, [dialog, loadConfig]);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => msg(""), 3000);
@@ -236,16 +249,26 @@ export default function Home() {
     fail("");
     dialog(null);
     try {
+      // IndexedDB can restore a project before the server's model settings arrive.
+      // Keep the user's first edit pending instead of sending it to a template.
+      let ai = !manual && !template && glm;
+      if (!manual && !template && !glm && !localMode) {
+        stage("正在连接模型服务");
+        const ready = await loadConfig();
+        signal.throwIfAborted();
+        if (ready === null) throw Error("暂时无法读取模型配置。请重试，或在设置中手动选择本地模板。");
+        ai = ready;
+        source = ai ? MODEL : "本地模板";
+      }
       if (manual) {
         code = draft;
         summary = "已检查并应用代码修改。";
         source = "代码编辑";
-      } else if (template || !glm) {
+      } else if (!ai) {
         const result = local(request, v?.code, example || p?.kind);
         ({ code, summary, name, kind } = result);
         source = "本地模板";
       }
-      const ai = !template && !manual && glm;
       const actions = fix ? replay.current : [];
       const trace = actions.map(a => a.key || a.type + "#" + (a.index + 1)).join(" → ");
       const original = p?.versions[0]?.request || "";
@@ -431,7 +454,7 @@ export default function Home() {
             {mode}
             <ChevronDown size={14} />
           </button>
-          {!glm && !p && (
+          {localMode && !p && (
             <button disabled={working} className="connect" onClick={settings}>
               {hasGLM ? "切换到" : "连接"} GLM-4.7-Flash
             </button>
@@ -758,7 +781,7 @@ export default function Home() {
               </div>
               <div className="bottom">
                 {warning}
-                {!working && !failure && !glm && (
+                {!working && !failure && localMode && (
                   <div className="suggests">
                     {[
                       p.kind === "timer" ? "改为 45 分钟" : "换成紫色主题",
@@ -1004,7 +1027,7 @@ export default function Home() {
             {modal === "settings" && (
               <>
                 <button
-                  className={"option " + (!glm ? "chosen" : "")}
+                  className={"option " + (localMode ? "chosen" : "")}
                   onClick={() => {
                     setOffline(true);
                     dialog(null);
@@ -1019,7 +1042,7 @@ export default function Home() {
                       AI。
                     </p>
                   </div>
-                  {!glm && <Check />}
+                  {localMode && <Check />}
                 </button>
                 <button
                   className={"option " + (glm ? "chosen" : "")}
@@ -1036,7 +1059,7 @@ export default function Home() {
                     <b>{MODEL}</b>
                     <p>限流或繁忙时自动切换到免费的 GLM-4-Flash-250414。</p>
                     <p>
-                      {configured
+                      {configured === true
                         ? "已配置服务器密钥"
                         : secret
                           ? "本次会话已配置密钥"
@@ -1045,7 +1068,7 @@ export default function Home() {
                   </div>
                   {glm && <Check />}
                 </button>
-                {!configured && (
+                {configured !== true && (
                   <>
                     <p>
                       临时密钥只在当前页面内存中使用，生成时由本站服务端转发给智谱，刷新后清除。请勿在应用需求中填写密钥。
