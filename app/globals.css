@@ -1126,6 +1126,21 @@ kbd {
   margin: 5px 0 0;
   font-size: 14px;
 }
+.defaultModel {
+  display: inline-block;
+  padding: 1px 7px;
+  font-size: 12px;
+  margin-left: 4px;
+  border-radius: 6px;
+  background: #e7edff;
+  color: #294dc9;
+}
+.warning .switchModel {
+  display: inline;
+  text-decoration: underline;
+  font-weight: 600;
+  margin-left: 6px;
+}
 .chosen,
 .option:hover,
 .hist:hover {
@@ -1498,7 +1513,7 @@ kbd {
     padding-left: 0;
   }
   .connect:after {
-    content: "连接 GLM";
+    content: "选择模型";
     font-size: 12px;
   }
   .modelBtn {

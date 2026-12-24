@@ -47,6 +47,14 @@ import { checkStorage, generate } from "../forge/glm";
 import { projects, save, remove, type Project } from "../forge/store";
 
 const MODEL = "GLM-4.7-Flash";
+const DEEPSEEK = "DeepSeek-V4-Flash";
+type Provider = "deepseek" | "glm";
+type Availability = { glm: boolean; deepseek: boolean };
+const preferenceKey = "forge.provider";
+function selectProvider(available: Availability, preferred: Provider | null) {
+  if (preferred && available[preferred]) return preferred;
+  return available.deepseek ? "deepseek" : available.glm ? "glm" : null;
+}
 const EXAMPLE_PROMPT = "帮我做一个每月记账本";
 const icons = [Wallet, BookImage, Timer, ListChecks, Zap];
 const chips = [0, 3, 2, 1, 4];
@@ -106,25 +114,27 @@ export default function Home() {
     [draftOverride, edit] = useState<string | null>(null),
     [more, moreDemos] = useState(false),
     [mine, showMine] = useState(false);
-  const [configured, setConfig] = useState<boolean | null | "error">(null),
+  const [config, setConfig] = useState<Availability | null | "error">(null),
+    [preferred, prefer] = useState<Provider | null>(null),
     [secret, setSecret] = useState(""),
     [entry, setEntry] = useState(""),
     [offline, setOffline] = useState(false);
   const [removeId, target] = useState(""),
     [filter, search] = useState("");
   const validator = useRef(false);
-  const configRequest = useRef<Promise<boolean | null> | null>(null);
+  const configRequest = useRef<Promise<Availability | null> | null>(null);
   const loadConfig = useCallback(() => {
     if (configRequest.current) return configRequest.current;
     setConfig(null);
     const request = fetch("/api/generate", { cache: "no-store", signal: AbortSignal.timeout(10000) })
       .then(async response => {
         if (!response.ok) throw Error();
-        const info = await response.json() as { configured?: unknown; validator?: unknown };
+        const info = await response.json() as { configured?: unknown; validator?: unknown; deepseek?: unknown };
         if (typeof info.configured !== "boolean") throw Error();
         validator.current = info.validator === true;
-        setConfig(info.configured);
-        return info.configured;
+        const available = { glm: info.configured, deepseek: info.deepseek === true };
+        setConfig(available);
+        return available;
       })
       .catch(() => { setConfig("error"); return null; })
       .finally(() => { configRequest.current = null; });
@@ -135,29 +145,33 @@ export default function Home() {
   const cancel = useRef<AbortController | null>(null),
     textarea = useRef<HTMLTextAreaElement>(null),
     chat = useRef<HTMLDivElement>(null);
-  const hasGLM = Boolean(configured === true || secret),
-    glm = hasGLM && !offline;
+  const available = config && config !== "error" ? config : null;
+  const hasGLM = Boolean(available?.glm || secret);
+  const provider = offline ? null : selectProvider({
+    glm: hasGLM, deepseek: Boolean(available?.deepseek),
+  }, preferred);
+  const glm = provider === "glm", deepseek = provider === "deepseek";
   const draft = draftOverride ?? v?.code ?? "";
   const dialog = useCallback((next: Modal) => {
     setModal(next);
     if (next !== "settings") setEntry("");
     if (next !== "projects") search("");
   }, []);
-  const localMode = offline || (configured === false && !secret);
-  const mode = glm ? MODEL : localMode ? "本地模板" : configured === "error" ? "连接失败" : "正在连接";
+  const localMode = offline || (!!available && !provider);
+  const mode = deepseek ? DEEPSEEK : glm ? MODEL : localMode ? "本地模板" : config === "error" ? "连接失败" : "正在连接";
   const working = Boolean(status);
   // Never replace a custom request or an existing project with a sample.
-  const alternative = !p && glm ? demos.find(d =>
+  const alternative = !p && provider ? demos.find(d =>
     d.prompt === text.trim() || (text.trim() === EXAMPLE_PROMPT && d.id === "money")
   ) : undefined;
-  const slowMessage = "智谱响应较慢，可以继续等待。";
+  const slowMessage = (deepseek ? "DeepSeek" : "智谱") + "响应较慢，可以继续等待。";
   useEffect(() => {
-    if (status !== "正在生成 React 代码" && status !== "正在修复代码") return;
+    if (status !== "正在生成 React 代码" && !/^正在修复代码 \d+\/\d+$/.test(status)) return;
     const timer = window.setTimeout(() => {
       stage(current => current === status ? slowMessage : current);
     }, 15000);
     return () => clearTimeout(timer);
-  }, [status]);
+  }, [status, slowMessage]);
   useEffect(() => {
     projects()
       .then((list) => {
@@ -166,6 +180,10 @@ export default function Home() {
         if (location.hash && window.innerWidth <= 760) collapse(true);
       })
       .catch(() => fail("浏览器无法打开项目存储，请检查隐私设置。"));
+    try {
+      const saved = localStorage.getItem(preferenceKey);
+      if (saved === "glm" || saved === "deepseek") prefer(saved);
+    } catch { /* Some embedded browsers disable storage. */ }
     void loadConfig();
     const change = () => {
       cancel.current?.abort();
@@ -251,15 +269,16 @@ export default function Home() {
     try {
       // IndexedDB can restore a project before the server's model settings arrive.
       // Keep the user's first edit pending instead of sending it to a template.
-      let ai = !manual && !template && glm;
-      if (!manual && !template && !glm && !localMode) {
+      let selected = manual || template ? null : provider;
+      if (!manual && !template && !provider && !localMode) {
         stage("正在连接模型服务");
         const ready = await loadConfig();
         signal.throwIfAborted();
         if (ready === null) throw Error("暂时无法读取模型配置。请重试，或在设置中手动选择本地模板。");
-        ai = ready;
-        source = ai ? MODEL : "本地模板";
+        selected = selectProvider(ready, preferred);
+        source = selected === "deepseek" ? DEEPSEEK : selected ? MODEL : "本地模板";
       }
+      const ai = selected !== null;
       if (manual) {
         code = draft;
         summary = "已检查并应用代码修改。";
@@ -281,24 +300,24 @@ export default function Home() {
       let repair = initial;
       let evidence: Evidence | undefined;
       const rejected = new Set<string>();
-      // Initial generation plus up to three fixes. A user-triggered repair
-      // starts with a known failure, so its first call counts as fix #1.
-      const lastPass = ai ? (fix ? 2 : 3) : 0;
+      // Charge a user-triggered repair against the same per-request budget.
+      const maxRepairs = selected === "deepseek" ? 1 : 3;
+      const lastPass = ai ? maxRepairs - Number(fix) : 0;
       for (let pass = 0; pass <= lastPass; pass++) {
         const count = pass + Number(fix);
-        if (ai) {
-          const title = repair ? "正在修复代码 " + count + "/3" : "正在生成 React 代码";
+        if (selected) {
+          const title = repair ? "正在修复代码 " + count + "/" + maxRepairs : "正在生成 React 代码";
           stage(title);
           try {
             code = await generate(
-              modelRequest, code || v?.code || "", repair, secret, signal,
-              n => stage(title + (source === MODEL ? "" : " · " + source) + " · " + n.toLocaleString() + " 字符"),
-              selected => { source = selected; },
+              modelRequest, code || v?.code || "", repair, selected === "glm" ? secret : "", signal,
+              n => stage(title + (source === mode ? "" : " · " + source) + " · " + n.toLocaleString() + " 字符"),
+              name => { source = name; }, selected,
             );
           } catch (error) {
             signal.throwIfAborted();
             const message = String((error as Error).message);
-            if (pass >= lastPass || !/服务中断|超出输出长度|没有收到应用代码|terminated|network error|Unexpected end of JSON/i.test(message))
+            if (selected === "deepseek" || pass >= lastPass || !/服务中断|超出输出长度|没有收到应用代码|terminated|network error|Unexpected end of JSON/i.test(message))
               throw error;
             repair = ("上次输出中断，请精简为更短的完整组件，避免重复代码，保留全部原始要求。 " + repair).slice(0, 600);
             continue;
@@ -312,7 +331,7 @@ export default function Home() {
           evidence = await inspect(code, id, signal, goal, actions, validator.current && ai, stage);
           evidence.repairs = count;
           if (ai) {
-            summary = (source === MODEL ? "" : "主模型繁忙，已切换备用模型。") +
+            summary = (source === "GLM-4-Flash-250414" ? "主模型繁忙，已切换备用模型。" : "") +
               (count ? "经过 " + count + " 次修复，" : "") +
               (evidence.checks.length ? "已通过下列检查。" : "已通过代码与启动检查，请在预览中试用。");
           }
@@ -322,7 +341,7 @@ export default function Home() {
           if (e instanceof ValidatorUnavailable) throw e;
           const why = String((e as Error).message).replace(/(?:请在组件函数内调用 Hook。|Minified React error #321)[^\n]*/,
             "React Hook 使用位置错误，useState、useEffect、ForgeKit.useKeys 等只能在组件最外层调用，不能放入回调或另一个 useEffect 中。");
-          if (pass === lastPass) throw Error((ai ? "3 次修复后仍未通过，" +
+          if (pass === lastPass) throw Error((ai ? maxRepairs + " 次修复后仍未通过，" +
             (p ? "已保留原版本。" : "未保存失败版本。") : "") + why.split("\n")[0].slice(0, 300));
           // Repeating a rejected candidate verbatim can consume every attempt.
           // On recurrence restart from the previous accepted version, or the
@@ -368,7 +387,7 @@ export default function Home() {
       stage("");
       pending("");
       cancel.current = null;
-      // Start only after the cancelled GLM stream has unwound.
+      // Start only after the cancelled model stream has unwound.
       if (signal.reason === "use-template" && alternative) void run(alternative.id);
     }
   }
@@ -401,6 +420,13 @@ export default function Home() {
   }
   function settings() {
     dialog("settings");
+  }
+  function chooseModel(next: Provider) {
+    prefer(next);
+    try { localStorage.setItem(preferenceKey, next); } catch { /* Session only. */ }
+    setOffline(false);
+    fail("");
+    dialog(null);
   }
   const offerExample = !p && !working && text === "";
   const composer = (
@@ -450,13 +476,13 @@ export default function Home() {
             disabled={working}
             title="选择生成方式"
           >
-            {glm ? <Cpu /> : <LayoutGrid />}
+            {provider ? <Cpu /> : <LayoutGrid />}
             {mode}
             <ChevronDown size={14} />
           </button>
           {localMode && !p && (
             <button disabled={working} className="connect" onClick={settings}>
-              {hasGLM ? "切换到" : "连接"} GLM-4.7-Flash
+              {available?.deepseek ? "选择模型" : (hasGLM ? "切换到 " : "连接 ") + MODEL}
             </button>
           )}
         </div>
@@ -506,7 +532,12 @@ export default function Home() {
   const warning = failure ? (
     <div role="alert" className="warning">
       <CircleAlert size={17} />
-      <span>{failure}{templateChoice}</span>
+      <span>{failure}
+        {deepseek && hasGLM && (
+          <button className="switchModel" onClick={() => chooseModel("glm")}>切换到 GLM</button>
+        )}
+        {templateChoice}
+      </span>
       <button aria-label="关闭提示" onClick={() => fail("")}>
         <X size={16} />
       </button>
@@ -900,7 +931,7 @@ export default function Home() {
                 </div>
               </div>
               {failure && (hide || fullscreen || tab === "code") && warning}
-              {runtime && glm && (
+              {runtime && provider && (
                 <button
                   className="repair"
                   disabled={working}
@@ -1026,32 +1057,22 @@ export default function Home() {
             )}
             {modal === "settings" && (
               <>
-                <button
-                  className={"option " + (localMode ? "chosen" : "")}
-                  onClick={() => {
-                    setOffline(true);
-                    dialog(null);
-                    fail("");
-                  }}
-                >
-                  <LayoutGrid />
-                  <div>
-                    <b>本地模板</b>
-                    <p>
-                      免密钥体验五种应用，可改标题、配色和计时长度。使用规则匹配，不调用
-                      AI。
-                    </p>
-                  </div>
-                  {localMode && <Check />}
-                </button>
+                {available?.deepseek && (
+                  <button className={"option " + (deepseek ? "chosen" : "")}
+                    onClick={() => chooseModel("deepseek")}>
+                    <Cpu />
+                    <div>
+                      <b>{DEEPSEEK}</b> <span className="defaultModel">默认</span>
+                      <p>通过 370.ai 生成应用。使用本站额度，生成后最多自动修复一次。</p>
+                    </div>
+                    {deepseek && <Check />}
+                  </button>
+                )}
                 <button
                   className={"option " + (glm ? "chosen" : "")}
                   onClick={() => {
-                    if (hasGLM) {
-                      setOffline(false);
-                      dialog(null);
-                      fail("");
-                    } else document.getElementById("key")?.focus();
+                    if (hasGLM) chooseModel("glm");
+                    else document.getElementById("key")?.focus();
                   }}
                 >
                   <Cpu />
@@ -1059,7 +1080,7 @@ export default function Home() {
                     <b>{MODEL}</b>
                     <p>限流或繁忙时自动切换到免费的 GLM-4-Flash-250414。</p>
                     <p>
-                      {configured === true
+                      {available?.glm
                         ? "已配置服务器密钥"
                         : secret
                           ? "本次会话已配置密钥"
@@ -1068,7 +1089,16 @@ export default function Home() {
                   </div>
                   {glm && <Check />}
                 </button>
-                {configured !== true && (
+                <button className={"option " + (localMode ? "chosen" : "")}
+                  onClick={() => { setOffline(true); dialog(null); fail(""); }}>
+                  <LayoutGrid />
+                  <div>
+                    <b>本地模板</b>
+                    <p>免密钥体验五种应用，可改标题、配色和计时长度。使用规则匹配，不调用 AI。</p>
+                  </div>
+                  {localMode && <Check />}
+                </button>
+                {!available?.glm && (
                   <>
                     <p>
                       临时密钥只在当前页面内存中使用，生成时由本站服务端转发给智谱，刷新后清除。请勿在应用需求中填写密钥。
@@ -1105,9 +1135,7 @@ export default function Home() {
                         className="primary"
                         onClick={() => {
                           setSecret(entry);
-                          setOffline(false);
-                          dialog(null);
-                          fail("");
+                          chooseModel("glm");
                           msg("已选择 GLM，首次生成时验证密钥");
                         }}
                       >
@@ -1127,8 +1155,9 @@ export default function Home() {
                 </p>
                 <b>生成方式</b>
                 <p>
-                  本地模板支持记账、任务清单、番茄时钟、摄影集和习惯打卡。需要自由生成功能时，请连接
-                  GLM。生成时会向智谱发送需求、当前代码与必要的报错。
+                  本地模板支持记账、任务清单、番茄时钟、摄影集和习惯打卡。
+                  {available?.deepseek && "默认使用 DeepSeek，经 370.ai 接入。点输入框左下角可切换模型。"}
+                  GLM 由智谱提供。生成时会向所选服务发送需求、当前代码与必要的报错。
                 </p>
                 <b>保存与导出</b>
                 <p>
