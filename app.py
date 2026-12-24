@@ -13,6 +13,9 @@ ASSETS = "index.html app.js app.css runtime.js favicon.svg alpine.jpg lake.jpg p
 MODEL = "glm-4.7-flash"
 BACKUP = "glm-4-flash-250414"
 ENDPOINT = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+DEEPSEEK_MODEL = "deepseek-v4-flash"
+DEEPSEEK_ENDPOINT = "https://api.router.ai/v1/chat/completions"
+DEEPSEEK_FAILURE = "DeepSeek 未能完成生成，请切换到 GLM 后重试。"
 
 
 def bundle():
@@ -48,6 +51,10 @@ from starlette.middleware.gzip import GZipMiddleware
 app = FastAPI(title="Forge AI", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1500)
 secret = (os.getenv("GLM_API_KEY") or os.getenv("ZHIPU_API_KEY") or "").strip()
+deepseek_secret = (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+if not re.fullmatch(r"[!-~]{1,300}", deepseek_secret):
+    deepseek_secret = ""
+deepseek_calls = []
 system = (ROOT / "system.txt").read_text(encoding="utf-8")
 windows = {}
 spec = importlib.util.spec_from_file_location("forge_isolated", ROOT / "isolated.py")
@@ -83,13 +90,72 @@ def limited(client, maximum):
     return count >= maximum
 
 
+def deepseek_limited():
+    # Reserve one call across all visitors, including repairs and failed calls.
+    # Recent timestamps survive UTC midnight for the rolling ten-minute limit.
+    now = time.time()
+    midnight = now - now % 86400
+    recent = now - 600
+    deepseek_calls[:] = [t for t in deepseek_calls if t >= midnight or t > recent]
+    if sum(t >= midnight for t in deepseek_calls) >= 20 or sum(t > recent for t in deepseek_calls) >= 8:
+        return True
+    deepseek_calls.append(now)
+    return False
+
+
+async def deepseek_events(response):
+    # Whitelist content deltas only. Never relay provider diagnostics, even on
+    # an already-open stream. A premature EOF invalidates partial code.
+    has_text = False
+    async for line in response.aiter_lines():
+        if re.match(r"^event:\s*error", line, re.I):
+            break
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data:
+            continue
+        if data == "[DONE]":
+            if has_text:
+                yield b"data: [DONE]\n\n"
+                return
+            break
+        event = json.loads(data)
+        if not isinstance(event, dict) or event.get("error") or not isinstance(event.get("choices"), list):
+            break
+        if not event["choices"]:
+            continue
+        choice = event["choices"][0]
+        if (not isinstance(choice, dict) or choice.get("error")
+                or choice.get("finish_reason") not in (None, "", "stop")):
+            break
+        delta = choice.get("delta")
+        if delta is None:
+            continue
+        if not isinstance(delta, dict) or delta.get("error"):
+            break
+        content = delta.get("content")
+        if content is None or content == "":
+            continue
+        if not isinstance(content, str):
+            break
+        if content.strip():
+            has_text = True
+        clean = json.dumps({"choices": [{"delta": {"content": content}}]}, ensure_ascii=False)
+        yield ("data: " + clean + "\n\n").encode()
+    raise ValueError("Incomplete DeepSeek stream")
+
+
 def fail(status, reason):
     return JSONResponse({"error": reason}, status_code=status, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/generate")
 async def config():
-    return JSONResponse({"configured": bool(secret), "model": MODEL, "backup": BACKUP, "validator": True}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({
+        "configured": bool(secret), "deepseek": bool(deepseek_secret),
+        "model": MODEL, "backup": BACKUP, "validator": True,
+    }, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/validate")
@@ -148,15 +214,27 @@ async def generate(request: Request):
     if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2400
             or not isinstance(code, str) or len(code) > 80000):
         return fail(400, "请精简需求或项目代码")
-    own = headers.get("x-forge-key", "").strip()
-    key = own or secret
-    if not key:
-        return fail(401, "请先连接智谱，或使用本地模板创建应用。")
-    if not re.fullmatch(r"[!-~]{1,300}", key):
-        return fail(401, "请检查智谱密钥格式")
-    client = request.client.host if request.client else "local"
-    if limited("ip:" + client, 18) or (not own and limited("all", 90)):
-        return fail(429, "调用过于频繁，请稍后再试。")
+    provider = body.get("provider", "glm")
+    if provider not in ("glm", "deepseek"):
+        return fail(400, "不支持所选模型服务。")
+    deepseek = provider == "deepseek"
+    if deepseek:
+        # Match JavaScript string lengths, including non-BMP characters.
+        if len((prompt + code).encode("utf-16-le", "surrogatepass")) > 32000 * 2:
+            return fail(400, "DeepSeek 的需求和源码合计最多 32000 字符，请精简或切换到 GLM。")
+        key = deepseek_secret
+        if not key:
+            return fail(503, "DeepSeek 暂未配置，请切换到 GLM。")
+    else:
+        own = headers.get("x-forge-key", "").strip()
+        key = own or secret
+        if not key:
+            return fail(401, "请先连接智谱，或使用本地模板创建应用。")
+        if not re.fullmatch(r"[!-~]{1,300}", key):
+            return fail(401, "请检查智谱密钥格式")
+        client = request.client.host if request.client else "local"
+        if limited("ip:" + client, 18) or (not own and limited("all", 90)):
+            return fail(429, "调用过于频繁，请稍后再试。")
     message = json.dumps({
         "request": prompt, "currentSource": code, "repairError": str(body.get("error") or "")[:600],
     }, ensure_ascii=False)
@@ -167,27 +245,33 @@ async def generate(request: Request):
     if "React error #130" in message or "Element type is invalid" in message:
         guidance += "上次渲染了未定义的组件。修复时移除所有图标组件及第三方组件，全部改用原生元素。"
     payload = {
-        "stream": True, "max_tokens": 6800, "temperature": 0.15 if body.get("error") else 0.3,
+        "stream": True, "max_tokens": 6000 if deepseek else 6800,
+        "temperature": 0.15 if body.get("error") else 0.3,
         "messages": [{"role": "system", "content": guidance}, {"role": "user", "content": message}],
     }
-    session = httpx.AsyncClient(timeout=httpx.Timeout(150, connect=12))
+    session = httpx.AsyncClient(timeout=httpx.Timeout(150, connect=12), follow_redirects=False)
     # One logical generation. Only an explicit refusal before a stream starts
     # can switch models. Do not replay partial output or a cancelled request.
     streaming = False
     try:
-        for selected in (MODEL, BACKUP):
+        for selected in ((DEEPSEEK_MODEL,) if deepseek else (MODEL, BACKUP)):
             if await request.is_disconnected():
                 return fail(499, "已取消生成")
+            if deepseek and deepseek_limited():
+                return fail(429, "DeepSeek 已达调用限额（10 分钟 8 次，每 UTC 日 20 次），请切换到 GLM。")
             params = {**payload, "model": selected}
-            if selected == MODEL:
+            if selected != BACKUP:
                 params["thinking"] = {"type": "disabled"}
-            req = session.build_request("POST", ENDPOINT, json=params,
+            req = session.build_request("POST", DEEPSEEK_ENDPOINT if deepseek else ENDPOINT, json=params,
                                         headers={"Authorization": "Bearer " + key})
             response = await session.send(req, stream=True)
             status = response.status_code
             if status == 200:
                 streaming = True
                 break
+            if deepseek:
+                await response.aclose()
+                return fail(429 if status == 429 else 502, DEEPSEEK_FAILURE)
             code_id = ""
             try:
                 if status == 429:
@@ -210,7 +294,9 @@ async def generate(request: Request):
             if code_id in ("1308", "1310"):
                 return fail(429, "智谱使用额度已达上限，请等待额度重置。")
             return fail(429, "智谱拒绝了本次请求（429），请查看账户限制或稍后重试。")
-    except (httpx.HTTPError, UnicodeError):
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
+        if deepseek:
+            return fail(502, DEEPSEEK_FAILURE)
         return fail(502, "连接智谱失败或超时，请稍后重试。")
     finally:
         if not streaming:
@@ -218,10 +304,11 @@ async def generate(request: Request):
 
     async def events():
         try:
-            async for part in response.aiter_bytes():
+            async for part in (deepseek_events(response) if deepseek else response.aiter_bytes()):
                 yield part
-        except httpx.HTTPError:
-            yield b'\n\ndata: {"error":true}\n\n'
+        except (httpx.HTTPError, httpx.StreamError, ValueError, RecursionError):
+            error = json.dumps({"error": DEEPSEEK_FAILURE if deepseek else True}, ensure_ascii=False)
+            yield ("\n\ndata: " + error + "\n\n").encode()
         finally:
             await response.aclose()
             await session.aclose()
