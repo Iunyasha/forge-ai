@@ -406,3 +406,41 @@ test("刷新后立即修改会等待服务配置，不会误用本地模板", as
   expect(calls).toHaveLength(2);
   expect(calls[1].code).toBe(first);
 });
+
+test("旧任务的显示标签与筛选不符时，拦截修改并保护原始数据", async ({ page }) => {
+  const addedField = `export default function App() {
+    const [items,setItems] = useStoredState("tasks", []);
+    const [priority,setPriority] = useState("中");
+    const [filter,setFilter] = useState("全部");
+    const value = t => t.priority ?? "中";
+    function append(e) {
+      e.preventDefault();
+      setItems([...items, {name:e.target.elements.nameField.value, priority}]);
+    }
+    return <main>
+      <form onSubmit={append}>
+        <input name="nameField" />
+        <select value={priority} onChange={e=>setPriority(e.target.value)}>
+          <option>高</option><option>中</option><option>低</option>
+        </select>
+        <button>添加</button>
+      </form>
+      {["全部","高","中","低"].map(f=><button key={f} onClick={()=>setFilter(f)}>{f}</button>)}
+      <ul>{items.filter(t=>filter==="全部"||value(t)===filter).map((t,i)=>
+        <li key={i}>{t.name ?? t}<span>{value(t)}</span></li>)}</ul>
+    </main>;
+  }`;
+  const brokenFilter = addedField.replace("value(t)===filter", "t.priority===filter");
+  const calls = await openWorkbench(page, [first, brokenFilter, addedField]);
+  await submit(page, "创建可新增的待办清单，刷新后保留数据");
+  const app = preview(page);
+  await addTask(app, "取快递");
+  await submit(page, "增加优先级选择和筛选，保留原数据", true);
+  const medium = app.getByRole("button", { name: "中", exact: true });
+  await medium.click({timeout: 12000});
+  await expect(app.getByRole("listitem")).toHaveText(["取快递中"]);
+  expect(calls).toHaveLength(3);
+  expect(calls[2].error).toContain("筛选不一致");
+  expect(JSON.stringify(calls)).not.toContain("取快递");
+  await expect(page.locator(".version")).toHaveCount(2);
+});
