@@ -43,10 +43,30 @@ export async function generate(
     if (done) break;
   }
   if (!text.trim()) throw Error("没有收到应用代码，请稍后重试。");
+  return extractComponent(text);
+}
+
+export function extractComponent(text: string) {
   const blocks = Array.from(
-    text.matchAll(
-      /```(?:jsx|tsx|js|javascript|react|typescript)?\s*\n([\s\S]*?)```/gi,
-    ),
-  ).map((m) => m[1]);
-  return (blocks.sort((a, b) => b.length - a.length)[0] || text).trim();
+    text.matchAll(/^[ \t]*```([^\r\n`]*)\r?\n([\s\S]*?)```/gm),
+    m => ({ language: m[1].trim().toLowerCase(), body: m[2].trim() }),
+  );
+  const js = blocks.filter(b => /^(jsx?|tsx?|react|javascript|typescript)?$/.test(b.language));
+  const component = js.find(b => /export\s+default\b/.test(b.body)) || js[0];
+  if (!component) return text.trim();
+  // A separate CSS fence is part of the app too. Use textContent in the
+  // sandbox and a quoted literal, never interpolate CSS as executable code.
+  const css = blocks.filter(b => b.language === "css").map(b => b.body).join("\n");
+  if (!css) return component.body;
+  return component.body + "\n{ const sheet = document.createElement('style'); sheet.textContent = " +
+    JSON.stringify(css) + "; document.head.appendChild(sheet); }";
+}
+
+// Usability check, not a security boundary. The browser sandbox stays in force.
+export function checkInteractions(code: string) {
+  const js = code.replace(/\/\*[^]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, " ");
+  const blocked = js.match(/(?:^|[^.\w$])(?:(?:window|globalThis)\s*\.\s*)?(prompt|alert|confirm)\s*\(/);
+  if (blocked) {
+    throw Error("预览不支持 " + blocked[1] + "() 弹窗。请改用页内输入框、确认按钮或提示文字。");
+  }
 }

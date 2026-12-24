@@ -1,10 +1,12 @@
 "use client";
 import { useRef, useState, useEffect } from "react";
+import { checkInteractions } from "./glm";
 import { makeHTML } from "./sandbox";
 import { records, persist, type Project } from "./store";
 import { CircleAlert, RefreshCw } from "lucide-react";
 
 export async function inspect(code: string, id: string, signal: AbortSignal) {
+  checkInteractions(code);
   const uid = crypto.randomUUID();
   const html = await makeHTML(code, id, (await records(id)) || {}, uid);
   signal.throwIfAborted();
@@ -28,7 +30,9 @@ export async function inspect(code: string, id: string, signal: AbortSignal) {
     }
     function receive(e: MessageEvent) {
       if (e.source !== el.contentWindow || e.data?.uid !== uid) return;
-      if (e.data.type === "ready") finish();
+      if (e.data.type === "ready") {
+        finish(e.data.unstyled ? "预览使用了未定义的样式类，请补齐布局和控件的内嵌 CSS。" : undefined);
+      }
       if (e.data.type === "error") finish(String(e.data.message).slice(0, 500));
     }
     signal.addEventListener("abort", abort);
@@ -51,7 +55,9 @@ export function Preview({
   const [ready, show] = useState(false);
   const code = p.versions[p.current].code;
   const cb = useRef({ onError, notice });
-  cb.current = { onError, notice };
+  useEffect(() => {
+    cb.current = { onError, notice };
+  }, [onError, notice]);
   useEffect(() => {
     const uid = crypto.randomUUID();
     let live = true;

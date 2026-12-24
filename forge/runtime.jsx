@@ -1,6 +1,8 @@
 // Bundled locally. Only ever executed in the sandbox or the standalone export.
 import React from "react";
 import { createRoot } from "react-dom/client";
+import { compile } from "tailwindcss";
+import tailwind from "tailwindcss/index.css" with { type: "text" };
 import {
   Plus,
   X,
@@ -132,14 +134,75 @@ class Guard extends React.Component {
 }
 function Mounted() {
   React.useEffect(() => {
-    const t = setTimeout(() => {
-      if (!document.getElementById("root")?.childElementCount)
-        report("没有渲染出可见内容");
-      else send("ready");
+    const root = document.getElementById("root");
+    const styles = watchUtilities(root);
+    const t = setTimeout(async () => {
+      try {
+        await styles.ready();
+        if (!root?.childElementCount) return report("没有渲染出可见内容");
+        const unstyled = root.querySelectorAll("[class]").length >= 3 &&
+          !root.querySelector("[style]") &&
+          !Array.from(document.styleSheets).some(
+            sheet => sheet.ownerNode?.id !== "forge-base" && sheet.cssRules.length,
+          );
+        send("ready", { unstyled });
+      } catch (error) {
+        report(error);
+      }
     }, 120);
-    return () => clearTimeout(t);
+    return () => { clearTimeout(t); styles.stop(); };
   }, []);
   return null;
+}
+
+// Compile only classes present in this isolated document. The compiler and
+// theme are bundled into the export too. Never load a CDN or run user CSS
+// directives in the host workbench.
+function watchUtilities(root) {
+  const seen = new Set();
+  const sheet = document.createElement("style");
+  const utility = /(?:^|:)(?:flex|grid|inline-flex|inline-grid|(?:p[trblxy]?|m[trblxy]?|gap|space-[xy]|w|h|min-[wh]|max-[wh]|bg|text|font|items|justify|grid-cols|rounded|shadow|ring|border|from|to|leading|tracking)-[^\s]+)$/;
+  let compiler, active = true, current = Promise.resolve();
+  const update = (nodes) => {
+    const next = [];
+    function collect(el) {
+      for (const token of el.classList) {
+        if (token.length > 256 || seen.has(token) || seen.size >= 2048) continue;
+        seen.add(token);
+        next.push(token);
+      }
+    }
+    for (const node of nodes) {
+      if (node.nodeType !== 1) continue;
+      collect(node);
+      node.querySelectorAll("[class]").forEach(collect);
+    }
+    if (!next.length) return;
+    if (!compiler) {
+      if (!next.some(token => utility.test(token))) return;
+      compiler = compile(tailwind + "\n@custom-variant dark (&:where(.dark, .dark *));");
+      next.splice(0, next.length, ...seen);
+    }
+    current = current.then(async () => {
+      if (!active) return;
+      const css = (await compiler).build(next);
+      if (!active) return;
+      if (!sheet.isConnected) document.head.append(sheet);
+      sheet.textContent = css;
+    });
+    current.catch(report);
+  };
+  const observer = new MutationObserver(changes => {
+    const nodes = new Set();
+    for (const mutation of changes) {
+      if (mutation.type === "attributes") nodes.add(mutation.target);
+      else for (const node of mutation.addedNodes) nodes.add(node);
+    }
+    update(nodes);
+  });
+  observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
+  update([root]);
+  return { ready: () => current, stop() { active = false; observer.disconnect(); sheet.remove(); } };
 }
 Object.assign(window, {
   React,
