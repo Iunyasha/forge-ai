@@ -5,6 +5,7 @@ export async function generate(
   key: string,
   signal: AbortSignal,
   progress: (size: number) => void,
+  onModel?: (name: string) => void,
 ) {
   const res = await fetch("/api/generate", {
     method: "POST",
@@ -20,6 +21,8 @@ export async function generate(
       ((await res.json().catch(() => null)) as { error?: string } | null)
         ?.error || "请求失败，请检查网络。",
     );
+  onModel?.(res.headers.get("X-Forge-Model") === "glm-4-flash-250414"
+    ? "GLM-4-Flash-250414" : "GLM-4.7-Flash");
   const stream = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = "",
     text = "";
