@@ -250,13 +250,18 @@ export default function Home() {
             repair,
             secret,
             signal,
-            (n) => stage(title + " · " + n.toLocaleString() + " 字符"),
+            (n) => stage((source === MODEL ? title : "已切换至 " + source) + " · " + n.toLocaleString() + " 字符"),
+            (selected) => {
+              source = selected;
+              if (source !== MODEL) stage("主模型限流或繁忙，已切换至 " + source);
+            },
           );
           summary = repair
             ? "已修复错误并通过启动检查。"
             : p
               ? "已更新应用并通过启动检查。"
               : "应用已生成，可以直接在预览中操作。";
+          if (source !== MODEL) summary = "主模型限流或繁忙，已自动切换备用模型。" + summary;
         }
         signal.throwIfAborted();
         stage("检查编译与应用启动");
@@ -978,6 +983,7 @@ export default function Home() {
                   <Cpu />
                   <div>
                     <b>{MODEL}</b>
+                    <p>限流或繁忙时自动切换到免费的 GLM-4-Flash-250414。</p>
                     <p>
                       {configured
                         ? "已配置服务器密钥"
