@@ -251,6 +251,123 @@ test("拦截未定义变量和无响应方向键，修复后可用真实键盘�
   await expect(button).toHaveText("计数 0");
 });
 
+test("浏览器默认计时策略下，一次生成即可验证八次方向键和重置", async ({ page }) => {
+  const counter = `export default function App() {
+    const [count, setCount] = useState(0);
+    ForgeKit.useKeys(key => { if (key.startsWith("Arrow")) setCount(n => n + 1); });
+    return <main><output>{count}</output><button onClick={() => setCount(0)}>重置</button></main>;
+  }`;
+  const calls = await openWorkbench(page, [counter], { configured: false, deepseek: true });
+  await submit(page, "做一个按方向键计数的计数器，支持重置");
+  const app = preview(page);
+  // Eleven serial timers at one wake-up per second would exceed this budget.
+  await expect(app.locator("output")).toHaveText("0", { timeout: 8000 });
+  expect(calls).toHaveLength(1);
+  await page.getByText(/验证记录 ·/).click();
+  await expect(page.getByText("按键 × 8，画面有变化")).toBeVisible();
+  await expect(page.getByText("重开点击")).toBeVisible();
+  const reset = app.getByRole("button", { name: "重置" });
+  await reset.focus();
+  for (const key of ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "ArrowLeft", "ArrowDown", "ArrowRight", "ArrowUp"])
+    await page.keyboard.press(key);
+  await expect(app.locator("output")).toHaveText("8");
+  await reset.click();
+  await expect(app.locator("output")).toHaveText("0");
+});
+
+// Keep the real sandbox, React and probes. Drop messages only from inspection
+// frames and shorten watchdogs only in the parent, after opening the workbench.
+const inspectionFrame = 'iframe[aria-hidden="true"][srcdoc]';
+async function stallInspection(page, phase, failures = 2) {
+  return page.evaluateHandle(({ selector, phase, failures }) => {
+    const attempts = [];
+    const timeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms, ...args) =>
+      timeout(fn, [9000, 12000, 30000].includes(ms) ? 1500 : ms, ...args);
+    window.addEventListener("message", event => {
+      const frame = document.querySelector(selector);
+      if (!frame || event.source !== frame.contentWindow || !event.data?.uid) return;
+      const { uid, type } = event.data;
+      if (attempts.at(-1)?.uid !== uid) {
+        const html = frame.srcdoc;
+        attempts.push({ uid, script: html.slice(html.lastIndexOf("<script>")), events: [] });
+      }
+      attempts.at(-1).events.push(type);
+      if (attempts.length <= failures && (phase === "startup" || type === "ready"))
+        event.stopImmediatePropagation();
+    }, true);
+    return attempts;
+  }, { selector: inspectionFrame, phase, failures });
+}
+
+async function expectSingleRetry(page, attempts) {
+  const passes = await attempts.jsonValue();
+  expect(passes).toHaveLength(2);
+  expect(passes[0].script).toContain("__mount");
+  expect(passes[1].script).toBe(passes[0].script);
+  await expect(page.locator(inspectionFrame)).toHaveCount(0);
+  return passes;
+}
+
+test("预览启动连续超时只重试同一份代码一次，不请求修复或保存项目", async ({ page }) => {
+  const calls = await openWorkbench(page, [first], { configured: true, deepseek: true });
+  const attempts = await stallInspection(page, "startup");
+  await submit(page, "做一个任务清单");
+  await expect(page.getByRole("alert")).toContainText("预览启动超时");
+  await expect(page.getByRole("button", { name: "切换到 GLM" })).toHaveCount(0);
+  await expect(page.getByRole("alert")).not.toContainText(/次修复|交互验证超时/);
+  await expectSingleRetry(page, attempts);
+  expect(calls).toHaveLength(1);
+  await page.reload();
+  await page.getByRole("button", { name: /最近项目/ }).click();
+  await expect(page.getByText("还没有项目")).toBeVisible();
+});
+
+test("交互验证超时与启动超时分开提示，修改失败后保留旧版本和数据", async ({ page }) => {
+  const calls = await openWorkbench(page, [first, second], { configured: false, deepseek: true });
+  const app = preview(page);
+  await submit(page, "做一个任务清单");
+  await addTask(app, "保留记录");
+  const attempts = await stallInspection(page, "interaction");
+  await submit(page, "标题改为本周任务", true);
+  await expect(page.getByRole("alert")).toContainText("交互验证超时");
+  await expect(page.getByRole("alert")).not.toContainText(/次修复|预览启动超时/);
+  const passes = await expectSingleRetry(page, attempts);
+  for (const pass of passes)
+    expect(pass.events).toEqual(expect.arrayContaining(["mounted", "checking", "progress"]));
+  expect(calls).toHaveLength(2);
+  await page.reload();
+  await expect(page.locator(".version")).toHaveCount(1);
+  await expect(app.getByRole("heading")).toHaveText("今日任务");
+  await expect(app.getByRole("listitem")).toHaveText(["保留记录"]);
+});
+
+test("首次验证超时后重试成功，只生成并保存一次", async ({ page }) => {
+  const calls = await openWorkbench(page, [first], { configured: false, deepseek: true });
+  const attempts = await stallInspection(page, "startup", 1);
+  await submit(page, "做一个任务清单");
+  await expect(preview(page).getByRole("heading")).toHaveText("今日任务");
+  await expectSingleRetry(page, attempts);
+  expect(calls).toHaveLength(1);
+  await expect(page.locator(".version")).toHaveCount(1);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("重新验证时可停止，立即清理检查框并保留需求", async ({ page }) => {
+  const calls = await openWorkbench(page, [first], { configured: false, deepseek: true });
+  const attempts = await stallInspection(page, "startup");
+  await submit(page, "做一个任务清单");
+  await expect(page.getByRole("status")).toContainText("重新验证");
+  await expect.poll(() => attempts.evaluate(items => items.length)).toBe(2);
+  await page.getByRole("button", { name: "停止" }).click();
+  await expect(page.getByText("已停止生成")).toBeVisible();
+  await expectSingleRetry(page, attempts);
+  expect(calls).toHaveLength(1);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: "应用需求" })).toHaveValue("做一个任务清单");
+  await expect(page.getByRole("button", { name: "生成应用" })).toBeEnabled();
+});
+
 test("点击报错后请求修复，自动重放两步点击并过滤仍报错的版本", async ({ page }) => {
   const failing = `export default function App() {
     const [open, setOpen] = useState(false);
