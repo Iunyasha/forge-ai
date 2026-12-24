@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: npm ci
+      - run: npm run runtime
+      - run: npm test
+      - run: npm run check
+      - run: node deploy/build.mjs
+      - run: python3 app.py --bundle
+      - run: python3 -m pip install gradio==6.29.1 -r requirements.txt
+      - run: python3 tests/test_modelscope.py
+      - run: python3 tests/test_isolated.py
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
