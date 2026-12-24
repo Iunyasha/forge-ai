@@ -2,6 +2,7 @@ export type Version = {
   code: string;
   request: string;
   summary: string;
+  evidence?: import("./validation").Evidence;
   source: string;
   at: number;
 };

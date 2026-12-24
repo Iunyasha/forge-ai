@@ -1,6 +1,6 @@
 // Bundled locally. Only ever executed in the sandbox or the standalone export.
 import React from "react";
-import { probeAddAction } from "./probe";
+import { probeAddAction, probeActions, traceActions } from "./probe";
 import { createRoot } from "react-dom/client";
 import { compile } from "tailwindcss";
 import tailwind from "tailwindcss/index.css" with { type: "text" };
@@ -10,6 +10,17 @@ import {
   Trash2,
   Check,
   ChevronRight,
+  ChevronUp,
+  ChevronDown,
+  ArrowUp,
+  ArrowDown,
+  RotateCw,
+  RefreshCw,
+  Edit,
+  Trash,
+  Save,
+  Undo,
+  CheckCircle,
   ChevronLeft,
   Clock,
   Play,
@@ -51,6 +62,17 @@ const Icons = {
   Trash2,
   Check,
   ChevronRight,
+  ChevronUp,
+  ChevronDown,
+  ArrowUp,
+  ArrowDown,
+  RotateCw,
+  RefreshCw,
+  Edit,
+  Trash,
+  Save,
+  Undo,
+  CheckCircle,
   ChevronLeft,
   Clock,
   Play,
@@ -86,7 +108,7 @@ const Icons = {
   Camera,
   ShoppingCart,
 };
-const { uid, data, standalone, inspecting, assets, project } = window.__config;
+const { uid, data, standalone, inspecting, assets, project, plan } = window.__config;
 delete window.__config;
 let values = data;
 if (standalone)
@@ -96,9 +118,14 @@ if (standalone)
 const send = (type, args = {}) => {
   if (!standalone) parent.postMessage({ uid, type, ...args }, "*");
 };
+const trace = [];
+let step = "";
+if (!standalone && !inspecting) traceActions(document.getElementById("root"), trace);
 const report = (e) => {
   const message = String(e?.message || e || "运行异常").slice(0, 500);
-  send("error", { message });
+  const stack = String(e?.stack || "").split("\n").slice(1, 4)
+    .map(line => line.replace(/(?:https?|blob|data):[^ )]+/g, "<preview>").slice(0, 115)).join("\n");
+  send("error", { message: (step ? step + " · " : "") + message, stack, trace });
   if (standalone) document.body.textContent = message;
 };
 window.addEventListener("error", (e) => report(e.error || e.message));
@@ -147,7 +174,9 @@ function Mounted() {
             sheet => sheet.ownerNode?.id !== "forge-base" && sheet.cssRules.length,
           );
         if (inspecting && !unstyled) await probeAddAction(root);
-        send("ready", { unstyled });
+        const checks = inspecting && plan && !unstyled
+          ? await probeActions(root, plan, action => { step = action; }) : [];
+        send("ready", { unstyled, checks });
       } catch (error) {
         report(error);
       }

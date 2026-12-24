@@ -11,9 +11,33 @@ function wantsStorage(prompt: string) {
 export function checkStorage(prompt: string, code: string) {
   if (!wantsStorage(prompt)) return;
   const js = executableText(code);
-  if (!/\buseStoredState\s*(?:<[^;]+?>\s*)?\(/.test(js)) {
+  if (!/\b(?:useStoredState|ForgeKit\.useHistory)\s*(?:<[^;]+?>\s*)?\(/.test(js)) {
     throw Error("需求明确要求刷新后保留数据。请把需要保存的业务状态从 useState(initial) 改为 useStoredState('稳定的字段名', initial)，使用它的 setter 更新数据，不要自行定义该 Hook。");
   }
+}
+
+// Supply only the capabilities needed by this request. Each optional helper
+// is also shipped in the offline document and the downloadable React project.
+export function guidance(prompt: string, code: string) {
+  const notes: string[] = [];
+  if (wantsStorage(prompt)) notes.push("直接调用内置 useStoredState(固定字符串键, 初始值) 管理需要保存的数值或记录。");
+  const grid = /数字合并|合并数字|合成数字|数字滑块|2048|滑动合并|ForgeKit\.(?:slide|useGrid)/i.test(prompt + code);
+  if (grid) notes.push("内置全局 ForgeKit 已提供通用滑动网格 Hook。在 App 函数体第一行直接写 const {cells,score,move,reset,stuck}=ForgeKit.useGrid({width:4,height:4,initial:2,spawn:2,merge:true}); 宽高和初始数量按用户需求调整。它内部已经处理初始化、四个方向键和合并积分。不要重写逻辑、不要另加键盘事件、绝不能放进 useEffect。cells 是按行排列的一维数字数组，0为空。用 cells.map 渲染 CSS 网格，用 score 显示分数，重开按钮 onClick={reset}。可选的屏幕按钮用 move('ArrowLeft') 等。直接在 JSX 用 cells.some 判断是否达标，stuck 为无法移动，均页内显示，不要重复计算。禁止 alert。空格显示空白不要写 0。棋盘容器宽 min(86vw,380px)，正方形色块，每个按钮至少44像素。用简洁色板和留白，禁止加计时、搜索、表单等无关功能。");
+  else if (/方向键|快捷键|键盘控制|ArrowLeft|ForgeKit\.useKeys/.test(prompt + code))
+    notes.push("内置全局 ForgeKit 不要定义或导入。组件函数最外层直接调用 ForgeKit.useKeys(key=>{...})，不能放入 useEffect。它负责注册和清理监听，始终使用最新状态，key 是 ArrowLeft 等字符串。");
+  if (/倒计时|计时器|秒表|番茄钟|ForgeKit\.useInterval/.test(prompt + code))
+    notes.push("可直接使用内置全局 ForgeKit.useInterval(回调,毫秒)，暂停时传 null。不要重定义。");
+  if (/搜索|查找|关键[字词]/.test(prompt)) notes.push("必须在新增表单外单独展示 <input type='search' placeholder='搜索'/>，新增 query 状态，并用 query 对当前列表实时过滤。清空 query 后恢复所有匹配当前筛选的记录。");
+  if (/优先级/.test(prompt) && !/保留优先级/.test(prompt)) notes.push("在新增表单内使用高、中、低三项原生 select 并在添加时存储所选值，任务行显示实际优先级，已有数据默认中。独立筛选器使用按钮组。");
+  if (/撤销|撤回/.test(prompt) && wantsStorage(prompt)) {
+    const amount = prompt.match(/(?:增加|加|\+)\s*(\d{1,6})/);
+    if (amount) notes.push("请直接在 App 组件最外层用全局内置 const {value,set,undo,reset,canUndo}=ForgeKit.useHistory('countHistory',0); 它封装 useStoredState 持久化和撤销历史。当前数值为 value，增加按钮 onClick={()=>set(value+" + amount[1] + ")}，不要引入输入框。撤销按钮 onClick={undo}，清零按钮 onClick={reset}。不要额外定义状态、useCallback 或计数逻辑。");
+    else notes.push("操作历史也用 useStoredState 持久化，确保刷新后仍能撤销。");
+  }
+  if (/待办|任务清单|任务管理/.test(prompt)) notes.push("每条任务用 li、原生 input type=checkbox、文字删除按钮。添加按钮必须显示“添加”文本。");
+  if (/每次|每点击|每按/.test(prompt)) notes.push("需求中按钮每次单击必须直接生效，使用唯一明确的文字，不能先选择再确认。数值用 output 展示，立即反映在页面上，不要给相反的操作使用同一名字。");
+  if (code && notes.length) notes.push("本轮务必实现以下修改，不能仅返回旧源码：" + prompt.slice(0, 180));
+  return notes.length ? ("\n实现约束\n" + notes.join("\n")).slice(0, Math.max(0, 2390 - prompt.length)) : "";
 }
 
 export async function generate(
@@ -25,9 +49,7 @@ export async function generate(
   progress: (size: number) => void,
   onModel?: (name: string) => void,
 ) {
-  const request = wantsStorage(prompt) && prompt.length < 2200
-    ? prompt + "\n保存要求：直接调用内置 useStoredState(固定字符串键, 初始值) 管理需要保存的数值或记录。仅临时输入用 useState。"
-    : prompt;
+  const request = prompt + guidance(prompt, code);
   const res = await fetch("/api/generate", {
     method: "POST",
     headers: {

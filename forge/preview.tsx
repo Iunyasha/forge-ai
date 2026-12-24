@@ -1,29 +1,49 @@
 "use client";
 import { useRef, useState, useEffect } from "react";
 import { checkInteractions } from "./glm";
-import { makeHTML } from "./sandbox";
+import { compileJS, makeHTML } from "./sandbox";
+import { checkBindings, planChecks, serverCheck, ValidatorUnavailable, type Action, type Evidence } from "./validation";
 import { records, persist, type Project } from "./store";
 import { CircleAlert, RefreshCw } from "lucide-react";
 
-export async function inspect(code: string, id: string, signal: AbortSignal) {
+export async function inspect(
+  code: string, id: string, signal: AbortSignal, request: string, replay: Action[],
+  backend: boolean, stage: (label: string) => void,
+): Promise<Evidence> {
   checkInteractions(code);
-  const uid = crypto.randomUUID();
-  const html = await makeHTML(code, id, (await records(id)) || {}, uid, "inspect");
+  const js = await compileJS(code);
+  checkBindings(js);
   signal.throwIfAborted();
-  return new Promise<void>((resolve, reject) => {
+  const plan = planChecks(request, code, replay);
+  let server: Evidence["server"] = "off";
+  if (backend) {
+    stage("在服务端隔离试运行");
+    try {
+      server = await serverCheck(js, plan, signal);
+    } catch (err) {
+      if (err instanceof TypeError || err instanceof DOMException)
+        throw new ValidatorUnavailable("隔离检查连接失败，请稍后重试。");
+      throw err;
+    }
+  }
+  stage(replay.length ? "重放操作，验证修复" : "在独立预览中测试交互");
+  const uid = crypto.randomUUID();
+  const html = await makeHTML(code, id, (await records(id)) || {}, uid, "inspect", { js, plan });
+  signal.throwIfAborted();
+  return new Promise<Evidence>((resolve, reject) => {
     const el = document.createElement("iframe");
     el.setAttribute("sandbox", "allow-scripts allow-forms");
     el.setAttribute("aria-hidden", "true");
     el.style.cssText =
       "position:fixed;width:800px;height:600px;top:-1000px;left:-1000px;visibility:hidden";
     const timer = setTimeout(() => finish("预览启动超时"), 9000);
-    function finish(err?: string) {
+    function finish(err?: string, checks: string[] = []) {
       clearTimeout(timer);
       window.removeEventListener("message", receive);
       signal.removeEventListener("abort", abort);
       el.remove();
       if (err) reject(Error(err));
-      else resolve();
+      else resolve({ checks, server, repairs: 0 });
     }
     function abort() {
       finish("生成已停止");
@@ -31,9 +51,11 @@ export async function inspect(code: string, id: string, signal: AbortSignal) {
     function receive(e: MessageEvent) {
       if (e.source !== el.contentWindow || e.data?.uid !== uid) return;
       if (e.data.type === "ready") {
-        finish(e.data.unstyled ? "预览使用了未定义的样式类，请补齐布局和控件的内嵌 CSS。" : undefined);
+        const checks = Array.isArray(e.data.checks) ? e.data.checks.slice(0, 12)
+          .filter((x: unknown) => typeof x === "string" && x.length < 64) : [];
+        finish(e.data.unstyled ? "预览使用了未定义的样式类，请补齐布局和控件的内嵌 CSS。" : undefined, checks);
       }
-      if (e.data.type === "error") finish(String(e.data.message).slice(0, 500));
+      if (e.data.type === "error") finish((String(e.data.message) + "\n" + String(e.data.stack || "")).slice(0, 540));
     }
     signal.addEventListener("abort", abort);
     window.addEventListener("message", receive);
@@ -47,7 +69,7 @@ export function Preview({
   notice,
 }: {
   p: Project;
-  onError: (s: string) => void;
+  onError: (s: string, trace: Action[]) => void;
   notice: (s: string) => void;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -61,10 +83,10 @@ export function Preview({
   useEffect(() => {
     const uid = crypto.randomUUID();
     let live = true;
-    const fail = (s: string) => {
+    const fail = (s: string, trace: Action[] = [], stack = "") => {
       if (live) {
         error(s);
-        cb.current.onError(s);
+        cb.current.onError((s + "\n" + stack).trim().slice(0, 460), trace);
       }
     };
     function receive(e: MessageEvent) {
@@ -75,7 +97,17 @@ export function Preview({
       )
         return;
       if (e.data.type === "ready") show(true);
-      if (e.data.type === "error") fail(String(e.data.message).slice(0, 400));
+      if (e.data.type === "error") {
+        const actions: Action[] = [];
+        if (Array.isArray(e.data.trace)) for (const item of e.data.trace.slice(-12)) {
+          if (item?.type === "key" && /^(?:Arrow(Up|Down|Left|Right)|Enter|Escape| |[wasdWASD])$/.test(item.key))
+            actions.push({ type: "key", key: String(item.key), index: 0 });
+          else if (["click", "input", "change"].includes(item?.type) &&
+                   Number.isInteger(item.index) && item.index >= 0 && item.index <= 500)
+            actions.push({ type: item.type, index: item.index });
+        }
+        fail(String(e.data.message).slice(0, 400), actions, String(e.data.stack || ""));
+      }
       if (e.data.type === "save") {
         try {
           const blob = JSON.stringify(e.data.values);
