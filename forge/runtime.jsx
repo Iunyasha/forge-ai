@@ -163,6 +163,7 @@ class Guard extends React.Component {
 function Mounted() {
   React.useEffect(() => {
     const root = document.getElementById("root");
+    if (inspecting) send("mounted");
     const styles = watchUtilities(root);
     const t = setTimeout(async () => {
       try {
@@ -173,9 +174,12 @@ function Mounted() {
           !Array.from(document.styleSheets).some(
             sheet => sheet.ownerNode?.id !== "forge-base" && sheet.cssRules.length,
           );
-        if (inspecting && !unstyled) await probeAddAction(root);
+        if (inspecting && !unstyled) {
+          send("checking");
+          await probeAddAction(root);
+        }
         const checks = inspecting && plan && !unstyled
-          ? await probeActions(root, plan, action => { step = action; }) : [];
+          ? await probeActions(root, plan, action => { step = action; send("progress"); }) : [];
         send("ready", { unstyled, checks });
       } catch (error) {
         report(error);

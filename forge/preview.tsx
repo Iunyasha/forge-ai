@@ -26,36 +26,79 @@ export async function inspect(
       throw err;
     }
   }
-  stage(replay.length ? "重放操作，验证修复" : "在独立预览中测试交互");
-  const uid = crypto.randomUUID();
-  const html = await makeHTML(code, id, (await records(id)) || {}, uid, "inspect", { js, plan });
-  signal.throwIfAborted();
-  return new Promise<Evidence>((resolve, reject) => {
+  const data = (await records(id)) || {};
+  const label = replay.length ? "重放操作，验证修复" : "在独立预览中测试交互";
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    const prefix = attempt ? "用原代码重新验证 · " : "";
+    stage(prefix + "正在启动预览");
+    const uid = crypto.randomUUID();
+    const html = await makeHTML(code, id, data, uid, "inspect", { js, plan });
+    signal.throwIfAborted();
+    try {
+      const checks = await inspectFrame(html, uid, signal, () => stage(prefix + label));
+      return { checks, server, repairs: 0 };
+    } catch (error) {
+      if (!(error instanceof PreviewTimeout) || attempt > 0) throw error;
+    }
+  }
+}
+
+// A missed browser deadline is not a code diagnostic. Retry locally, never
+// send it to the model as a repair request.
+class PreviewTimeout extends ValidatorUnavailable {}
+
+function inspectFrame(html: string, uid: string, signal: AbortSignal, onChecking: () => void) {
+  return new Promise<string[]>((resolve, reject) => {
     const el = document.createElement("iframe");
     el.setAttribute("sandbox", "allow-scripts allow-forms");
     el.setAttribute("aria-hidden", "true");
+    el.inert = true;
+    el.tabIndex = -1;
+    // Offscreen or visibility:hidden cross-origin frames can throttle every
+    // probe to one wake-up per second even when the host tab is foregrounded.
     el.style.cssText =
-      "position:fixed;width:800px;height:600px;top:-1000px;left:-1000px;visibility:hidden";
-    const timer = setTimeout(() => finish("预览启动超时"), 9000);
-    function finish(err?: string, checks: string[] = []) {
+      "position:fixed;width:800px;height:600px;top:0;left:0;opacity:0;pointer-events:none;border:0";
+    let checking = false;
+    let settled = false;
+    let timer = setTimeout(timeout, 9000);
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    function timeout() {
+      const phase = checking ? "交互验证" : "预览启动";
+      finish(new PreviewTimeout(phase + "超时。用原代码重试一次后仍未完成，未保存新版本。请保持页面在前台后重试。"));
+    }
+    function finish(err?: Error, checks: string[] = []) {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      clearTimeout(deadline);
       window.removeEventListener("message", receive);
       signal.removeEventListener("abort", abort);
       el.remove();
-      if (err) reject(Error(err));
-      else resolve({ checks, server, repairs: 0 });
+      if (err) reject(err);
+      else resolve(checks);
     }
     function abort() {
-      finish("生成已停止");
+      finish(Error("生成已停止"));
     }
     function receive(e: MessageEvent) {
       if (e.source !== el.contentWindow || e.data?.uid !== uid) return;
-      if (e.data.type === "ready") {
+      const { type } = e.data;
+      if (type === "mounted" && !checking) {
+        checking = true;
+        onChecking();
+        deadline = setTimeout(timeout, 30000);
+      }
+      if (checking && (type === "mounted" || type === "checking" || type === "progress")) {
+        clearTimeout(timer);
+        timer = setTimeout(timeout, 12000);
+      }
+      if (type === "ready") {
         const checks = Array.isArray(e.data.checks) ? e.data.checks.slice(0, 12)
           .filter((x: unknown) => typeof x === "string" && x.length < 64) : [];
-        finish(e.data.unstyled ? "预览使用了未定义的样式类，请补齐布局和控件的内嵌 CSS。" : undefined, checks);
+        finish(e.data.unstyled ? Error("预览使用了未定义的样式类，请补齐布局和控件的内嵌 CSS。") : undefined, checks);
       }
-      if (e.data.type === "error") finish((String(e.data.message) + "\n" + String(e.data.stack || "")).slice(0, 540));
+      if (type === "error") finish(Error((String(e.data.message) + "\n" + String(e.data.stack || "")).slice(0, 540)));
     }
     signal.addEventListener("abort", abort);
     window.addEventListener("message", receive);
