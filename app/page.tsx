@@ -40,6 +40,8 @@ import {
 } from "lucide-react";
 import { Waves, Gallery, Cover } from "../forge/gallery";
 import { inspect, Preview, downloadApp } from "../forge/preview";
+import { downloadProject } from "../forge/export";
+import { ValidatorUnavailable, type Action, type Evidence } from "../forge/validation";
 import { demos, local } from "../forge/templates";
 import { checkStorage, generate } from "../forge/glm";
 import { projects, save, remove, type Project } from "../forge/store";
@@ -110,6 +112,8 @@ export default function Home() {
     [offline, setOffline] = useState(false);
   const [removeId, target] = useState(""),
     [filter, search] = useState("");
+  const validator = useRef(false);
+  const replay = useRef<Action[]>([]);
   const cancel = useRef<AbortController | null>(null),
     textarea = useRef<HTMLTextAreaElement>(null),
     chat = useRef<HTMLDivElement>(null);
@@ -144,8 +148,11 @@ export default function Home() {
       })
       .catch(() => fail("浏览器无法打开项目存储，请检查隐私设置。"));
     fetch("/api/generate", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((r) => setConfig(!!(r as { configured: boolean }).configured))
+      .then((r) => r.json() as Promise<{ configured?: boolean; validator?: boolean }>)
+      .then((r) => {
+        validator.current = r.validator === true;
+        setConfig(!!r.configured);
+      })
       .catch(() => {});
     const change = () => {
       cancel.current?.abort();
@@ -238,48 +245,78 @@ export default function Home() {
         ({ code, summary, name, kind } = result);
         source = "本地模板";
       }
-      let repair = fix ? runtime : "";
       const ai = !template && !manual && glm;
-      for (let pass = 0; pass < 2; pass++) {
+      const actions = fix ? replay.current : [];
+      const trace = actions.map(a => a.key || a.type + "#" + (a.index + 1)).join(" → ");
+      const original = p?.versions[0]?.request || "";
+      const previous = v?.request || "";
+      const goal = [original, previous, request].filter((line, i, arr) =>
+        line && arr.indexOf(line) === i).join("\n");
+      const modelRequest = fix ? (request + "\n保留原有功能，最初需求为 " + original.slice(0, 1000) +
+        "\n最近要求为 " + previous.slice(0, 900)) : request;
+      const initial = fix ? (trace ? "触发步骤 " + trace + "\n" : "") + runtime : "";
+      let repair = initial;
+      let evidence: Evidence | undefined;
+      const rejected = new Set<string>();
+      // Initial generation plus up to three fixes. A user-triggered repair
+      // starts with a known failure, so its first call counts as fix #1.
+      const lastPass = ai ? (fix ? 2 : 3) : 0;
+      for (let pass = 0; pass <= lastPass; pass++) {
+        const count = pass + Number(fix);
         if (ai) {
-          const title = repair ? "正在修复代码" : "正在生成 React 代码";
+          const title = repair ? "正在修复代码 " + count + "/3" : "正在生成 React 代码";
           stage(title);
-          code = await generate(
-            request,
-            code || v?.code || "",
-            repair,
-            secret,
-            signal,
-            (n) => stage((source === MODEL ? title : "已切换至 " + source) + " · " + n.toLocaleString() + " 字符"),
-            (selected) => {
-              source = selected;
-              if (source !== MODEL) stage("主模型限流或繁忙，已切换至 " + source);
-            },
-          );
-          summary = repair
-            ? "已修复错误并通过启动检查。"
-            : p
-              ? "已更新应用并通过启动检查。"
-              : "应用已生成，可以直接在预览中操作。";
-          if (source !== MODEL) summary = "主模型限流或繁忙，已自动切换备用模型。" + summary;
+          try {
+            code = await generate(
+              modelRequest, code || v?.code || "", repair, secret, signal,
+              n => stage(title + (source === MODEL ? "" : " · " + source) + " · " + n.toLocaleString() + " 字符"),
+              selected => { source = selected; },
+            );
+          } catch (error) {
+            signal.throwIfAborted();
+            const message = String((error as Error).message);
+            if (pass >= lastPass || !/服务中断|超出输出长度|没有收到应用代码|terminated|network error|Unexpected end of JSON/i.test(message))
+              throw error;
+            repair = ("上次输出中断，请精简为更短的完整组件，避免重复代码，保留全部原始要求。 " + repair).slice(0, 600);
+            continue;
+          }
         }
         signal.throwIfAborted();
-        stage("检查编译与应用启动");
+        stage("检查语法与变量引用");
         try {
-          if (ai) checkStorage(request, code);
-          await inspect(code, id, signal);
+          if (!code.trim() || code.length > 80000) throw Error("请返回完整且小于 8 万字符的单文件组件。");
+          if (ai) checkStorage(goal, code);
+          evidence = await inspect(code, id, signal, goal, actions, validator.current && ai, stage);
+          evidence.repairs = count;
+          if (ai) {
+            summary = (source === MODEL ? "" : "主模型繁忙，已切换备用模型。") +
+              (count ? "经过 " + count + " 次修复，" : "") +
+              (evidence.checks.length ? "已通过下列检查。" : "已通过代码与启动检查，请在预览中试用。");
+          }
           break;
         } catch (e) {
           signal.throwIfAborted();
-          if (!ai || pass === 1) throw e;
-          repair = String((e as Error).message);
+          if (e instanceof ValidatorUnavailable) throw e;
+          const why = String((e as Error).message).replace(/(?:请在组件函数内调用 Hook。|Minified React error #321)[^\n]*/,
+            "React Hook 使用位置错误，useState、useEffect、ForgeKit.useKeys 等只能在组件最外层调用，不能放入回调或另一个 useEffect 中。");
+          if (pass === lastPass) throw Error((ai ? "3 次修复后仍未通过，" +
+            (p ? "已保留原版本。" : "未保存失败版本。") : "") + why.split("\n")[0].slice(0, 300));
+          // Repeating a rejected candidate verbatim can consume every attempt.
+          // On recurrence restart from the previous accepted version, or the
+          // original requirement for a new app, and keep the diagnostic.
+          const repeated = rejected.has(code);
+          rejected.add(code);
+          if (repeated) code = "";
+          repair = (repeated ? "上一轮重复了相同错误。请换用更简单的实现重新完成，不能重复原方案。 " : "") +
+            ("第 " + (count + 1) + " 次修复，检查失败\n" + why.slice(0, 390) +
+            (initial ? "\n同时修复首次故障 " + initial.slice(0, 160) : "")).slice(0, 600);
         }
       }
       signal.throwIfAborted();
       const at = new Date().getTime();
       const versions = [
         ...(p?.versions || []),
-        { request, source, summary, code, at },
+        { request, source, summary, code, at, evidence },
       ];
       const project = {
         id,
@@ -683,6 +720,19 @@ export default function Home() {
                       <small>{item.source}</small>
                     </div>
                     <p>{item.summary}</p>
+                    {item.evidence && (
+                      <details className="checks">
+                        <summary>验证记录 · {2 + item.evidence.checks.length + Number(item.evidence.server === "passed")} 项</summary>
+                        <ul>
+                          <li>语法与变量引用</li>
+                          {item.evidence.server === "passed" && <li>服务端隔离试运行</li>}
+                          <li>浏览器启动与样式</li>
+                          {item.evidence.checks.map((check, n) => <li key={n}>{check}</li>)}
+                        </ul>
+                        {item.evidence.server === "skipped" && <small>本次服务端试运行未覆盖，已在浏览器检查。</small>}
+                        <small>操作使用临时数据，仅覆盖列出的项目。</small>
+                      </details>
+                    )}
                     <button
                       disabled={working}
                       className={
@@ -844,7 +894,7 @@ export default function Home() {
                   <Preview
                     key={p.id + ":" + nonce + ":" + p.current}
                     p={p}
-                    onError={report}
+                    onError={(error, actions) => { replay.current = actions; report(error); }}
                     notice={msg}
                   />
                 </div>
@@ -1070,10 +1120,14 @@ export default function Home() {
             {modal === "export" && p && (
               <>
                 <p>
-                  将当前 V{p.current + 1} 版本和应用数据导出为可离线打开的 HTML
-                  文件。它会在浏览器中执行项目代码，请确认代码可信，并留意其中包含的个人数据。
+                  导出 V{p.current + 1} 和当前应用数据。HTML 可离线打开。工程 ZIP 包含可编辑的 React 源码和启动说明，需安装 Node.js 和 npm 依赖。
                 </p>
-                <div className="end">
+                <p>两种格式都包含应用记录。分享前请检查个人数据，只运行可信代码。
+                </p>
+                <div className="end exportActions">
+                  <button onClick={() => downloadProject(p).then(() => dialog(null), () => msg("工程导出失败，请重试"))}>
+                    <FileCode2 size={16} />下载工程 ZIP
+                  </button>
                   <button
                     className="primary"
                     onClick={() =>

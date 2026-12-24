@@ -1523,3 +1523,16 @@ kbd {
     width: 0.7em;
   }
 }
+
+.checks {
+  color: #425577;
+  font-size: 13px;
+  line-height: 1.65;
+  margin: -4px 0 14px;
+}
+.checks summary { cursor: pointer; color: #3555c9; width: fit-content; }
+.checks ul { padding-left: 21px; margin: 6px 0; }
+.checks li::marker { color: #159665; }
+.checks small { display: block; font-size: 12px; color: #65728b; }
+.modal .exportActions { flex-wrap: wrap; }
+.exportActions button { display: inline-flex; align-items: center; gap: 6px; }
