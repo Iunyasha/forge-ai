@@ -41,7 +41,7 @@ import {
 import { Waves, Gallery, Cover } from "../forge/gallery";
 import { inspect, Preview, downloadApp } from "../forge/preview";
 import { demos, local } from "../forge/templates";
-import { generate } from "../forge/glm";
+import { checkStorage, generate } from "../forge/glm";
 import { projects, save, remove, type Project } from "../forge/store";
 
 const MODEL = "GLM-4.7-Flash";
@@ -266,6 +266,7 @@ export default function Home() {
         signal.throwIfAborted();
         stage("检查编译与应用启动");
         try {
+          if (ai) checkStorage(request, code);
           await inspect(code, id, signal);
           break;
         } catch (e) {
