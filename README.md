@@ -1,12 +1,12 @@
 # Forge AI
 
-[在线试玩](https://forge-studio-lime-6q8.faler.chatgpt.site/) · [生成接口](app/api/generate/route.ts) · [预览与启动检查](forge/preview.tsx) · [本地存储](forge/store.ts)
+[在线试玩](https://www.modelscope.cn/studios/Inuyasha08/forge-ai?mode=full) · [生成接口](app/api/generate/route.ts) · [预览与启动检查](forge/preview.tsx) · [本地存储](forge/store.ts)
 
 用中文创建和修改小型 React 应用。单页工作台支持实时交互、代码编辑、手机预览、版本恢复和下载独立 HTML，无需注册。
 
 ## 快速体验
 
-**真实生成**　选择 GLM-4.7-Flash，在首页输入「做一个饮水记录器，目标 2000 ml，每次加 250 ml，刷新保留进度」，点击生成应用。运行后增加一杯，再刷新页面，检查能否恢复到 250 ml。免费模型高峰时可能限流，此时可稍后重试。
+**真实生成**　选择 GLM-4.7-Flash，在首页输入「做一个极简饮水记录器，目标 2000 ml，每次点“喝一杯”加 250 ml，刷新保留进度。用原生按钮和 CSS，不用图标」，点击生成应用。运行后增加一杯，再刷新页面，检查能否恢复到 250 ml。在线版遇到智谱提示模型繁忙时，最多自动重试两次。免费模型高峰时可能持续限流。此时可以先体验本地模板，稍后再试。
 
 **本地体验**　点击精选模板中的记账本，新增一笔 26 元支出。输入「换成紫色主题」，再从历史恢复到 V1，确认收支记录仍在。点开代码页可手动编辑并生成新版本。首页空输入框按 Tab 或点击示例可以填入需求，Enter 生成，Shift + Enter 换行。
 
@@ -18,6 +18,20 @@
 - 应用通过 `useStoredState` 保存数据。恢复历史版本只替换代码，保留当前记录。手动修改存储键或数据结构可能影响兼容性。
 - 下载 HTML 包含当前代码与数据。分享或执行导出文件之前，请确认内容和来源。
 - 不要在需求中填写任何密钥。请通过服务端环境变量配置模型。公开部署前应按实际访问量设置调用额度。
+
+## 线上部署
+
+在线版部署在[魔搭创空间](https://modelscope.cn/studios/Inuyasha08/forge-ai)。[FastAPI 与 Gradio 入口](app.py) 提供 React 工作台、静态资源和流式生成接口。它与 Next.js 版共用前端和模型提示词。打开分享链接后请允许浏览器保存站点数据。首次唤醒可能需要等待，模型繁忙时可以直接试用精选模板。
+
+在仓库根目录执行以下命令，生成 `dist/modelscope` 部署目录。
+
+```sh
+npm ci
+node deploy/build.mjs
+python3 app.py --bundle
+```
+
+将生成目录内的文件上传到创空间根目录，选择 Gradio 6.29.1、免费 CPU 和默认端口 7860，将 `GLM_API_KEY` 设置为密文变量。在魔搭上还需将明文变量 `PUBLIC_ORIGIN` 设为该空间的独立 HTTPS 源地址（形如 `https://账号名-空间名.ms.show`），以支持反向代理后的来源校验。发布后访问 `/api/generate` 查看配置状态。也支持 [Node.js 或 Docker 部署](deploy/README.md)。
 
 ## 本地启动
 
