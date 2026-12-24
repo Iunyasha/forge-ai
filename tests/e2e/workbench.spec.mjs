@@ -1,0 +1,338 @@
+import { expect, test } from "@playwright/test";
+import { strFromU8, unzipSync } from "fflate";
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+
+// Deterministic model output. The real workbench compiles, inspects, runs and saves it.
+const first = `export default function App() {
+  const [items, setItems] = useStoredState("tasks", []);
+  const [name, setName] = useState("");
+  function add(e) {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setItems([...items, name.trim()]);
+    setName("");
+  }
+  return <main>
+    <h1>今日任务</h1>
+    <form onSubmit={add}>
+      <input aria-label="任务名称" value={name} onChange={e => setName(e.target.value)} />
+      <button>添加</button>
+    </form>
+    <ul>{items.map((item, i) => <li key={i}>{item}</li>)}</ul>
+  </main>;
+}`;
+const second = first.replace("今日任务", "本周任务");
+const broken = `export default function App() {
+  return <form onSubmit={e => e.preventDefault()}><button>+</button></form>;
+}`;
+const preview = page => page.frameLocator('iframe[title="应用预览"]');
+
+test.beforeEach(async ({ context, baseURL }) => {
+  await context.route(/^https?:/, route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== baseURL) return route.abort();
+    return route.continue();
+  });
+});
+
+async function openWorkbench(page, responses) {
+  const calls = [];
+  await page.route("**/api/generate", route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fallback();
+    const content = responses[calls.length];
+    calls.push(request.postDataJSON());
+    if (!content) return route.fulfill({ status: 500, json: { error: "多余的生成请求" } });
+    const event = JSON.stringify({ choices: [{ delta: { content } }] });
+    return route.fulfill({
+      contentType: "text/event-stream",
+      headers: { "X-Forge-Model": "glm-4.7-flash" },
+      body: `data: ${event}\n\ndata: [DONE]\n\n`,
+    });
+  });
+  await page.goto("/");
+  await expect(page.getByTitle("选择生成方式")).toContainText("GLM-4.7-Flash");
+  return calls;
+}
+
+async function submit(page, prompt, edit = false) {
+  await page.getByRole("textbox", { name: edit ? "修改需求" : "应用需求" }).fill(prompt);
+  await page.getByRole("button", { name: edit ? "发送修改" : "生成应用" }).click();
+}
+
+async function addTask(app, name) {
+  await app.getByRole("textbox", { name: "任务名称" }).fill(name);
+  await app.getByRole("button", { name: "添加" }).click();
+  await expect(app.getByText(name, { exact: true })).toBeVisible();
+}
+
+async function download(page, name) {
+  await page.getByTitle("导出应用").click();
+  const downloaded = page.waitForEvent("download");
+  await page.getByRole("button", { name }).click();
+  return downloaded;
+}
+
+test("新增任务、刷新、修改标题再回滚，两个版本共享最新记录", async ({ page }) => {
+  const calls = await openWorkbench(page, [first, second]);
+  const app = preview(page);
+  await submit(page, "做一个可以添加任务的清单，刷新后保留数据");
+  await addTask(app, "订车票");
+  await page.reload();
+  await expect(app.getByRole("listitem")).toHaveText(["订车票"]);
+
+  await submit(page, "标题改为本周任务", true);
+  await expect(app.getByRole("heading")).toHaveText("本周任务");
+  await expect(app.getByRole("listitem")).toHaveText(["订车票"]);
+  await addTask(app, "预订酒店");
+  await page.getByTitle("历史版本").click();
+  await page.getByRole("button", { name: /^V1/ }).click();
+  await expect(app.getByRole("heading")).toHaveText("今日任务");
+  await page.reload();
+  await expect(app.getByRole("heading")).toHaveText("今日任务");
+  await expect(app.getByRole("listitem")).toHaveText(["订车票", "预订酒店"]);
+  await expect(page.getByRole("button", { name: /App.jsx · V2.*恢复/ })).toBeVisible();
+  expect(calls).toHaveLength(2);
+  expect(calls[1].code).toBe(first);
+  expect(JSON.stringify(calls[1])).not.toContain("订车票");
+});
+
+test("试运行发现无响应加号后，携带出错代码修复，只保存可操作版本", async ({ page }) => {
+  const calls = await openWorkbench(page, [broken, first]);
+  await submit(page, "任务清单，支持添加");
+  await addTask(preview(page), "提交申请");
+  expect(calls).toHaveLength(2);
+  expect(calls[1].code).toBe(broken);
+  expect(calls[1].error).toContain("空表单");
+  await expect(page.getByRole("button", { name: /App.jsx · V/ })).toHaveCount(1);
+});
+
+test("需求包含优先级时拦截遗漏的控件，验证选择结果随任务保存", async ({ page }) => {
+  const prioritized = `export default function App() {
+    const [items, setItems] = useStoredState("tasks", []);
+    const [priority, setPriority] = useState("中");
+    function add(e) {
+      e.preventDefault();
+      const task = e.target.elements.task.value;
+      setItems([...items, { task, priority }]);
+      e.target.elements.task.value = "";
+    }
+    return <main>
+      <form onSubmit={add}>
+        <input name="task" aria-label="任务名称" required />
+        <select aria-label="优先级" value={priority} onChange={e => setPriority(e.target.value)}>
+          <option>高</option><option>中</option><option>低</option>
+        </select>
+        <button>添加</button>
+      </form>
+      <ul>{items.map((t,i) => <li key={i}>{t.task} · {t.priority}</li>)}</ul>
+    </main>;
+  }`;
+  const calls = await openWorkbench(page, [first, prioritized]);
+  await submit(page, "任务清单，添加时可以选择优先级，刷新后保留");
+  const app = preview(page);
+  const priority = app.getByRole("combobox", { name: "优先级" });
+  await expect(priority).toBeVisible();
+  expect(calls).toHaveLength(2);
+  expect(calls[1].error).toContain("优先级");
+  await app.getByRole("textbox", { name: "任务名称" }).fill("更新资料");
+  await priority.selectOption({ label: "高" });
+  await app.getByRole("button", { name: "添加" }).click();
+  await expect(app.getByRole("listitem")).toHaveText(["更新资料 · 高"]);
+  await page.reload();
+  await expect(app.getByRole("listitem")).toHaveText(["更新资料 · 高"]);
+  await page.getByText(/验证记录 ·/).click();
+  await expect(page.getByText("优先级选择")).toBeVisible();
+  await expect(page.getByText("新增记录", { exact: true })).toBeVisible();
+});
+
+test("拦截未定义变量和无响应方向键，修复后可用真实键盘改变数值", async ({ page }) => {
+  const counter = `export default function App() {
+    const [count, setCount] = useState(0);
+    useEffect(() => {
+      function move(e) {
+        if (e.key === "ArrowRight") setCount(n => n + 1);
+        if (e.key === "ArrowLeft") setCount(n => n - 1);
+      }
+      window.addEventListener("keydown", move);
+      return () => window.removeEventListener("keydown", move);
+    }, []);
+    return <button>计数 {count}</button>;
+  }`;
+  const typo = counter.replace("n + 1", "missingCount + 1");
+  const inert = 'export default function App() { return <button>计数 0</button>; }';
+  const calls = await openWorkbench(page, [typo, inert, counter]);
+  await submit(page, "做一个左右方向键控制的计数器");
+  const button = preview(page).getByRole("button");
+  await expect(button).toHaveText("计数 0");
+  expect(calls).toHaveLength(3);
+  expect(calls[1].error).toContain("missingCount");
+  expect(calls[2].error).toMatch(/方向键|按键/);
+  await button.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(button).toHaveText("计数 1");
+  await page.keyboard.press("ArrowLeft");
+  await expect(button).toHaveText("计数 0");
+});
+
+test("点击报错后请求修复，自动重放两步点击并过滤仍报错的版本", async ({ page }) => {
+  const failing = `export default function App() {
+    const [open, setOpen] = useState(false);
+    const [n, setN] = useStoredState("claimed", 0);
+    function claim() { throw Error("领取失败"); }
+    return <main>
+      <h1>领取记录</h1>
+      <button onClick={() => setOpen(true)}>展开</button>
+      {open && <button onClick={claim}>领取</button>}
+      <p>已领取 {n}</p>
+    </main>;
+  }`;
+  const stillFailing = failing.replace("领取失败", "重试仍失败");
+  const working = failing.replace('throw Error("领取失败");', 'setN(n + 1);')
+    .replace("领取记录", "领取记录已修复");
+  const calls = await openWorkbench(page, [failing, stillFailing, working]);
+  await submit(page, "做一个领取计数器");
+  const app = preview(page);
+  const claim = async () => {
+    await app.getByRole("button", { name: "展开" }).click();
+    await app.getByRole("button", { name: "领取" }).click();
+  };
+  await claim();
+  await page.getByRole("button", { name: "修复运行错误" }).click();
+  await expect(app.getByRole("heading")).toHaveText("领取记录已修复", { timeout: 12000 });
+  expect(calls).toHaveLength(3);
+  expect(calls[1].error).toContain("领取失败");
+  expect(calls[2].error).toContain("重试仍失败");
+  await expect(page.getByRole("button", { name: /App.jsx · V/ })).toHaveCount(2);
+  await page.getByText(/验证记录 ·/).last().click();
+  await expect(page.getByText("回放 2 步")).toBeVisible();
+  await expect(app.getByText("已领取 0")).toBeVisible();
+  await claim();
+  await expect(app.getByText("已领取 1")).toBeVisible();
+});
+
+test("连续三次修复失败后停止，原版本和数据仍可用", async ({ page }) => {
+  const invalid = 'export default function App() { throw Error("无法加载列表"); }';
+  const calls = await openWorkbench(page, [first, ...Array(4).fill(invalid)]);
+  const app = preview(page);
+  await submit(page, "做一个任务清单");
+  await addTask(app, "保留的记录");
+  await submit(page, "增加搜索功能", true);
+  await expect(page.getByRole("alert")).toContainText(/3 次修复.*已保留原版本/);
+  expect(calls).toHaveLength(5);
+  expect(calls[2].code).toBe(invalid);
+  expect(calls[3].code).toBe(first);
+  expect(calls[3].error).toContain("重复");
+  for (const attempt of calls.slice(2)) expect(attempt.error).toContain("无法加载列表");
+  await expect(app.getByRole("listitem")).toHaveText(["保留的记录"]);
+  await page.reload();
+  await expect(page.getByRole("button", { name: /App.jsx · V/ })).toHaveCount(1);
+  await expect(app.getByRole("heading")).toHaveText("今日任务");
+  await addTask(app, "还能添加");
+  await expect(app.getByRole("listitem")).toHaveText(["保留的记录", "还能添加"]);
+});
+
+test("导出 HTML 后断网打开，包含原始记录，离线新增后刷新仍能读到", async ({ page, context }, info) => {
+  await openWorkbench(page, [first]);
+  await submit(page, "创建任务清单");
+  await addTask(preview(page), "出发前检查");
+  const file = await download(page, "下载 HTML");
+  expect(file.suggestedFilename()).toMatch(/\.html$/);
+  const path = info.outputPath("export.html");
+  await file.saveAs(path);
+  await context.setOffline(true);
+  const standalone = await context.newPage();
+  await standalone.goto(pathToFileURL(path).href);
+  await expect(standalone.getByRole("listitem")).toHaveText(["出发前检查"]);
+  await addTask(standalone, "离线任务");
+  await standalone.reload();
+  await expect(standalone.getByRole("listitem")).toHaveText(["出发前检查", "离线任务"]);
+});
+
+test("工程 ZIP 包含当前源码、项目记录和构建入口", async ({ page }) => {
+  await openWorkbench(page, [first, second]);
+  await submit(page, "创建任务清单");
+  await addTask(preview(page), "同步资料");
+  await submit(page, "改名为本周任务", true);
+  await expect(preview(page).getByRole("heading")).toHaveText("本周任务");
+  const file = await download(page, "下载工程 ZIP");
+  expect(file.suggestedFilename()).toMatch(/\.zip$/);
+  const archive = unzipSync(await readFile(await file.path()));
+  const text = name => strFromU8(archive[name]);
+  expect(text("src/App.tsx")).toBe(second);
+  expect(JSON.parse(text("src/data.json")).tasks).toEqual(["同步资料"]);
+  expect(text("src/main.jsx")).toContain("App.tsx");
+  expect(JSON.parse(text("package.json")).scripts.build).toContain("vite build");
+  expect(text("README.md")).toContain("npm run dev");
+});
+
+test("精选记账模板无需模型，新增支出更新余额、支出和趋势图", async ({ page }) => {
+  const calls = await openWorkbench(page, []);
+  await page.getByRole("button", { name: /个人记账本/ }).click();
+  const app = preview(page);
+  const balance = app.locator(".tile strong").first();
+  const expense = app.locator(".tile strong").last();
+  const amount = async el => Number((await el.innerText()).replace(/[^\d.-]/g, ""));
+  const before = await amount(balance);
+  const spent = await amount(expense);
+  const points = app.locator("svg[viewBox='0 0 700 120'] circle");
+  const count = await points.count();
+  await app.getByPlaceholder("记录名称").fill("城际车票");
+  await app.getByPlaceholder("金额").fill("36.50");
+  await app.getByRole("button", { name: "添加记录" }).click();
+  await expect(app.getByText("城际车票")).toBeVisible();
+  expect(await amount(balance)).toBeCloseTo(before - 36.5);
+  expect(await amount(expense)).toBeCloseTo(spent + 36.5);
+  await expect(points).toHaveCount(count + 1);
+  expect(calls).toHaveLength(0);
+});
+
+test("数值按钮即使无报错也要按指定步长变化，且撤销能还原", async ({ page }) => {
+  const counter = (step) => 'export default function App(){const [n,set]=useState(0);return <main><output>{n}</output><button onClick={()=>set(n+' + step + ')}>补货</button><button onClick={()=>set(0)}>撤销</button></main>}';
+  const calls = await openWorkbench(page, [counter(1),counter(12)]);
+  await submit(page,"库存计数器，每次点“补货”加 12，支持撤销");
+  const app = preview(page);
+  await expect(app.locator("output")).toHaveText("0");
+  expect(calls).toHaveLength(2);
+  expect(calls[1].error).toContain("数值增加 12");
+  await app.getByText("补货").click();
+  await expect(app.locator("output")).toHaveText("12");
+  await app.getByText("撤销").click();
+  await expect(app.locator("output")).toHaveText("0");
+});
+
+test("网格辅助函数在打包后可独立运行，键盘与重置更新画面", async ({page}) => {
+  const source = 'export default function App(){const {cells,score,reset}=ForgeKit.useGrid({width:5,height:3});return <main><div>{cells.join(",")}</div><output>{score}</output><button onClick={reset}>重置</button></main>}';
+  const calls = await openWorkbench(page,[source]);
+  await submit(page, "做一个方向键可操作的 5 列 3 行滑动网格，加入重置功能");
+  const app = preview(page);
+  const grid = app.locator('main > div');
+  await expect(grid).toBeVisible();
+  expect(calls).toHaveLength(1);
+  const start = await grid.innerText();
+  expect(start.split(",")).toHaveLength(15);
+  await app.getByRole("button").focus();
+  for(const key of ["ArrowUp","ArrowRight","ArrowDown","ArrowLeft"]) await page.keyboard.press(key);
+  await expect(grid).not.toHaveText(start);
+  await app.getByText("重置").click();
+  await expect(app.locator("output")).toHaveText("0");
+  expect((await grid.innerText()).split(",").filter(n => n !== "0")).toHaveLength(2);
+});
+
+test("通用历史记录可跨刷新撤销并重置", async ({page}) => {
+  const source = 'export default function App(){ const {value, set, canUndo, undo, reset} = ForgeKit.useHistory("stock",0); return <main><output>{value}</output><button onClick={()=>set(value+12)}>补货</button><button disabled={!canUndo} onClick={undo}>撤销</button><button onClick={reset}>重置</button></main>}';
+  const calls=await openWorkbench(page,[source]);
+  await submit(page,"库存每次点“补货”加 12，刷新保留数据，支持撤销和重置");
+  const app=preview(page);
+  await app.getByText("补货").click();
+  await app.getByText("补货").click();
+  await expect(app.locator("output")).toHaveText("24");
+  await page.reload();
+  await expect(app.locator("output")).toHaveText("24");
+  await app.getByText("撤销").click();
+  await expect(app.locator("output")).toHaveText("12");
+  await app.getByText("重置").click();
+  await expect(app.locator("output")).toHaveText("0");
+  expect(calls).toHaveLength(1);
+});
