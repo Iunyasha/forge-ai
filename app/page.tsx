@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import {
   X,
   FolderClosed,
@@ -90,7 +90,7 @@ export default function Home() {
   const p = all.find((x) => x.id === active),
     v = p?.versions[p.current];
   const [text, input] = useState(""),
-    [modal, dialog] = useState<Modal>(null),
+    [modal, setModal] = useState<Modal>(null),
     [toast, msg] = useState("");
   const [status, stage] = useState(""),
     [waiting, pending] = useState(""),
@@ -101,7 +101,7 @@ export default function Home() {
     [hide, collapse] = useState(false),
     [tab, setTab] = useState<"preview" | "code">("preview");
   const [nonce, reload] = useState(0),
-    [draft, edit] = useState(""),
+    [draftOverride, edit] = useState<string | null>(null),
     [more, moreDemos] = useState(false),
     [mine, showMine] = useState(false);
   const [configured, setConfig] = useState(false),
@@ -115,8 +115,26 @@ export default function Home() {
     chat = useRef<HTMLDivElement>(null);
   const hasGLM = Boolean(configured || secret),
     glm = hasGLM && !offline;
+  const draft = draftOverride ?? v?.code ?? "";
+  const dialog = useCallback((next: Modal) => {
+    setModal(next);
+    if (next !== "settings") setEntry("");
+    if (next !== "projects") search("");
+  }, []);
   const mode = glm ? MODEL : "本地模板";
   const working = Boolean(status);
+  // Never replace a custom request or an existing project with a sample.
+  const alternative = !p && glm ? demos.find(d =>
+    d.prompt === text.trim() || (text.trim() === EXAMPLE_PROMPT && d.id === "money")
+  ) : undefined;
+  const slowMessage = "智谱响应较慢，可以继续等待。";
+  useEffect(() => {
+    if (status !== "正在生成 React 代码" && status !== "正在修复代码") return;
+    const timer = window.setTimeout(() => {
+      stage(current => current === status ? slowMessage : current);
+    }, 15000);
+    return () => clearTimeout(timer);
+  }, [status]);
   useEffect(() => {
     projects()
       .then((list) => {
@@ -131,6 +149,7 @@ export default function Home() {
       .catch(() => {});
     const change = () => {
       cancel.current?.abort();
+      edit(null);
       setActive(location.hash.slice(1));
       dialog(null);
       setTab("preview");
@@ -152,27 +171,20 @@ export default function Home() {
       window.removeEventListener("popstate", change);
       window.removeEventListener("keydown", esc);
     };
-  }, []);
+  }, [dialog]);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => msg(""), 3000);
     return () => clearTimeout(t);
   }, [toast]);
   useEffect(() => {
-    edit(v?.code || "");
-    report("");
-  }, [v]);
-  useEffect(() => {
     if (chat.current) chat.current.scrollTop = chat.current.scrollHeight;
   }, [p, working, failure]);
-  useEffect(() => {
-    if (modal !== "settings") setEntry("");
-    if (modal !== "projects") search("");
-  }, [modal]);
   function go(id = "") {
     if (working) cancel.current?.abort();
     history.pushState(null, "", location.pathname + (id ? "#" + id : ""));
     setActive(id);
+    edit(null);
     fail("");
     report("");
     input("");
@@ -258,7 +270,7 @@ export default function Home() {
         }
       }
       signal.throwIfAborted();
-      const at = Date.now();
+      const at = new Date().getTime();
       const versions = [
         ...(p?.versions || []),
         { request, source, summary, code, at },
@@ -272,6 +284,7 @@ export default function Home() {
         current: versions.length - 1,
       };
       await commit(project);
+      edit(null);
       if (!p) {
         history.pushState(null, "", location.pathname + "#" + id);
         setActive(id);
@@ -282,12 +295,15 @@ export default function Home() {
       report("");
       reload((n) => n + 1);
     } catch (e) {
-      if (signal.aborted) msg("已停止生成");
-      else fail((e as Error).message || "生成失败，请重试");
+      if (signal.aborted) {
+        if (signal.reason !== "use-template") msg("已停止生成");
+      } else fail((e as Error).message || "生成失败，请重试");
     } finally {
       stage("");
       pending("");
       cancel.current = null;
+      // Start only after the cancelled GLM stream has unwound.
+      if (signal.reason === "use-template" && alternative) void run(alternative.id);
     }
   }
   function fillPrompt(prompt: string) {
@@ -303,8 +319,8 @@ export default function Home() {
   }
   async function restore(i: number) {
     if (!p || working) return;
-    await commit({ ...p, current: i, updated: Date.now() });
-    edit(p.versions[i].code);
+    await commit({ ...p, current: i, updated: new Date().getTime() });
+    edit(null);
     setTab("preview");
     reload((n) => n + 1);
     report("");
@@ -409,10 +425,22 @@ export default function Home() {
       </div>
     </div>
   );
+  const templateChoice = alternative && (!working || status === slowMessage) ? (
+    <button
+      type="button"
+      style={{ textDecoration: "underline", fontWeight: 600, marginLeft: 4 }}
+      onClick={() => {
+        if (cancel.current) cancel.current.abort("use-template");
+        else void run(alternative.id);
+      }}
+    >
+      改用本地{alternative.label}模板
+    </button>
+  ) : null;
   const warning = failure ? (
     <div role="alert" className="warning">
       <CircleAlert size={17} />
-      <span>{failure}</span>
+      <span>{failure}{templateChoice}</span>
       <button aria-label="关闭提示" onClick={() => fail("")}>
         <X size={16} />
       </button>
@@ -475,7 +503,7 @@ export default function Home() {
   const log = working ? (
     <div className="loading" role="status">
       <LoaderCircle className="spin" size={18} />
-      {status}
+      <span>{status}{templateChoice}</span>
     </div>
   ) : null;
   return (
