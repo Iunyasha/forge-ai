@@ -336,3 +336,73 @@ test("通用历史记录可跨刷新撤销并重置", async ({page}) => {
   await expect(app.locator("output")).toHaveText("0");
   expect(calls).toHaveLength(1);
 });
+
+test("拦截无效删除和无效恢复，允许待办移入回收站后保留原文", async ({ page }) => {
+  const fixed = `export default function App() {
+    const [tasks, setTasks] = useStoredState("tasks", []);
+    function add(e) {
+      e.preventDefault();
+      const field = e.currentTarget.elements.task;
+      setTasks([...tasks, { name: field.value, deleted: false }]);
+      field.value = "";
+    }
+    function move(item, deleted) {
+      setTasks(tasks.map(t => t === item ? { ...t, deleted } : t));
+    }
+    return <main>
+      <form onSubmit={add}><input name="task" aria-label="任务名称" /><button>添加</button></form>
+      <ul aria-label="待办">{tasks.filter(t => !t.deleted).map(item =>
+        <li key={item.name}><span>{item.name}</span><button onClick={() => move(item, true)}>删除</button></li>)}</ul>
+      <h2>回收站</h2>
+      <ul aria-label="回收站">{tasks.filter(t => t.deleted).map(item =>
+        <li key={item.name}><span>{item.name}</span><button onClick={() => move(item, false)}>恢复</button></li>)}</ul>
+    </main>;
+  }`;
+  const calls = await openWorkbench(page, [
+    fixed.replace("move(item, true)", "{}"),
+    fixed.replace("move(item, false)", "{}"),
+    fixed,
+  ]);
+  await submit(page, "待办清单，支持新增、删除到回收站和从回收站恢复");
+  const app = preview(page);
+  const active = app.getByRole("list", { name: "待办" });
+  const trash = app.getByRole("list", { name: "回收站" });
+  await expect(app.getByRole("heading", { name: "回收站" })).toBeVisible({ timeout: 12000 });
+  expect(calls).toHaveLength(3);
+  expect(calls[1].error).toContain("删除");
+  expect(calls[2].error).toContain("恢复");
+  await expect(app.getByRole("listitem")).toHaveCount(0);
+  await addTask(app, "归还图书");
+  await active.getByRole("button", { name: "删除" }).click();
+  await expect(active).toBeEmpty();
+  await expect(trash).toContainText("归还图书");
+  await trash.getByRole("button", { name: "恢复" }).click();
+  await expect(trash).toBeEmpty();
+  await expect(active).toContainText("归还图书");
+});
+
+test("刷新后立即修改会等待服务配置，不会误用本地模板", async ({ page }) => {
+  const calls = await openWorkbench(page, [first, second]);
+  await submit(page, "创建可以新增任务的清单");
+  const app = preview(page);
+  await addTask(app, "夜跑");
+  let release;
+  const ready = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/generate", async route => {
+    if (route.request().method() !== "GET") return route.fallback();
+    await ready;
+    return route.fulfill({ json: { configured: true } });
+  });
+  await page.reload();
+  await expect(app.getByText("夜跑")).toBeVisible();
+  await expect(page.getByTitle("选择生成方式")).toContainText("正在连接");
+  await submit(page, "把今日任务改为本周任务", true);
+  try {
+    await expect(page.getByText("正在连接模型服务").first()).toBeVisible();
+    expect(calls).toHaveLength(1);
+  } finally { release(); }
+  await expect(app.getByRole("heading")).toHaveText("本周任务");
+  await expect(app.getByText("夜跑")).toBeVisible();
+  expect(calls).toHaveLength(2);
+  expect(calls[1].code).toBe(first);
+});
