@@ -195,18 +195,29 @@ export async function probeActions(root, plan, step) {
     }
     if (found && plan.remove && root.textContent.includes(testValue)) {
       step("删除测试记录");
-      const remove = [...(row()?.querySelectorAll("button") || [])].find(b =>
+      const controls = () => [...(row()?.querySelectorAll("button,[role=button]") || [])].filter(visible);
+      const deleteButton = () => controls().find(b =>
         /删除|移除|delete|remove|^×$/i.test(label(b)) || b.querySelector(".lucide-trash-2"));
+      const restoreButton = () => controls().find(b => /恢复|撤回|撤销|还原|restore|undo/i.test(label(b)));
+      const remove = deleteButton();
       if (!remove) throw Error("新增任务未找到删除按钮，请给每行添加可点击的文字删除按钮。");
-      if (remove) {
-        await click(remove);
-        if (root.textContent.includes(testValue)) {
-          const confirmButton = find(/^(确认|确定|是的|confirm)/i);
-          if (confirmButton) await click(confirmButton);
-        }
-        if (root.textContent.includes(testValue)) throw Error("删除后测试任务仍然存在。");
-        checked.push("删除记录");
+      await click(remove);
+      if (root.textContent.includes(testValue) && !restoreButton()) {
+        const confirmButton = find(/^(确认|确定|是的|confirm)/i);
+        if (confirmButton) await click(confirmButton);
       }
+      // A trash row may keep the original label. Require a real transition
+      // in both directions, not just a second copy or an unrelated undo link.
+      if (root.textContent.includes(testValue)) {
+        const restore = restoreButton();
+        if (!restore || deleteButton() || root.textContent.split(testValue).length !== 2)
+          throw Error("删除后测试任务仍然存在。");
+        step("恢复已删除的记录");
+        await click(restore);
+        if (!deleteButton() || restoreButton() || root.textContent.split(testValue).length !== 2)
+          throw Error("点击恢复后，测试任务没有回到可操作的列表。");
+        checked.push("删除并恢复记录");
+      } else checked.push("删除记录");
     }
   } else if (plan.add) {
     throw Error("未找到可填写的任务名称与添加按钮，请在首页提供可用的新增表单。");
