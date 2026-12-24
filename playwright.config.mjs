@@ -13,6 +13,14 @@ export default defineConfig({
     baseURL,
     browserName: "chromium",
     channel: process.env.PLAYWRIGHT_CHANNEL,
+    // Exercise the browser's normal scheduling for sandboxed inspection frames.
+    launchOptions: {
+      ignoreDefaultArgs: [
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+      ],
+    },
     trace: "retain-on-failure",
   },
   webServer: {
